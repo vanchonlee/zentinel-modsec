@@ -578,23 +578,90 @@ impl Transformation for SqlHexDecode {
 }
 
 /// Serialize non-ASCII code points as IIS-style %u escapes.
+///
+/// ModSecurity v3's `utf8ToUnicode` (utf8_to_unicode.cc) works on the
+/// request's bytes, and so does this one: the stand-ins of invalid bytes are
+/// read back as their bytes first. As v3 does, a sequence with the shape of
+/// UTF-8 is written as the `%u` of its code point even when it is overlong
+/// (`C0 AF` becomes `%u002f`, which `urlDecodeUni` makes `/`), followed by
+/// its first byte when it is overlong or a surrogate; the first byte of a
+/// sequence cut short or with a byte that does not continue it is dropped;
+/// any other byte from 0x80 up is kept; and NUL is dropped unless it is the
+/// last byte.
 pub struct Utf8ToUnicode;
+
+/// v3's `encode()` in utf8_to_unicode.cc, on bytes.
+fn utf8_to_unicode_v3(input: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut out = Vec::with_capacity(input.len() * 2);
+    let n = input.len();
+    let cont = |i: usize| input.get(i).is_some_and(|b| b & 0xC0 == 0x80);
+    let mut i = 0;
+    while i < n {
+        let c = input[i];
+        let left = n - i;
+        // The length of a sequence of the shape of UTF-8, or 0 when there is
+        // none; with its code point.
+        let mut len = 0usize;
+        let mut d = 0u32;
+        if c & 0x80 == 0 {
+            if !(c == 0 && n > i + 1) {
+                out.push(c);
+            }
+        } else if c & 0xE0 == 0xC0 {
+            if left >= 2 && cont(i + 1) {
+                len = 2;
+                d = (u32::from(c & 0x1F) << 6) | u32::from(input[i + 1] & 0x3F);
+            }
+        } else if c & 0xF0 == 0xE0 {
+            if left >= 3 && cont(i + 1) && cont(i + 2) {
+                len = 3;
+                d = (u32::from(c & 0x0F) << 12)
+                    | (u32::from(input[i + 1] & 0x3F) << 6)
+                    | u32::from(input[i + 2] & 0x3F);
+            }
+        } else if c & 0xF8 == 0xF0 {
+            if c >= 0xF5 {
+                out.push(c);
+            }
+            if left >= 4 && cont(i + 1) && cont(i + 2) && cont(i + 3) {
+                len = 4;
+                d = (u32::from(c & 0x07) << 18)
+                    | (u32::from(input[i + 1] & 0x3F) << 12)
+                    | (u32::from(input[i + 2] & 0x3F) << 6)
+                    | u32::from(input[i + 3] & 0x3F);
+            }
+        } else {
+            out.push(c);
+        }
+        if len > 0 {
+            write!(&mut out, "%u{d:04x}").expect("writing to a Vec");
+            if (0xD800..=0xDFFF).contains(&d) {
+                out.push(c);
+            }
+            let overlong = match len {
+                4 => d < 0x1_0000,
+                3 => d < 0x800,
+                _ => d < 0x80,
+            };
+            if overlong {
+                out.push(c);
+            }
+            i += len;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
 
 impl Transformation for Utf8ToUnicode {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        if input.is_ascii() {
+        if input.is_ascii() && !input.as_bytes()[..input.len().saturating_sub(1)].contains(&0) {
             return Cow::Borrowed(input);
         }
-        use std::fmt::Write;
-        let mut result = String::with_capacity(input.len());
-        for c in input.chars() {
-            if c.is_ascii() {
-                result.push(c);
-            } else {
-                write!(&mut result, "%u{:04x}", c as u32).expect("writing to a String");
-            }
-        }
-        Cow::Owned(result)
+        let bytes = crate::bytes::request_bytes(input);
+        Cow::Owned(crate::bytes::text_from_vec(utf8_to_unicode_v3(&bytes)))
     }
 
     fn name(&self) -> &'static str {
@@ -876,6 +943,34 @@ mod tests {
         let t = Utf8ToUnicode;
         assert_eq!(t.transform("École Ａ 🍺"), "%u00c9cole %uff21 %u1f37a");
         assert!(matches!(t.transform("ASCII%20\0"), Cow::Borrowed(_)));
+    }
+
+    /// As ModSecurity v3, on the bytes of the request: overlong sequences
+    /// decode (and keep their first byte), a lead byte that nothing
+    /// continues is dropped, a stray continuation byte is kept.
+    #[test]
+    fn utf8_to_unicode_on_bytes_as_v3() {
+        let t = Utf8ToUnicode;
+        let v = |b: &[u8]| {
+            crate::bytes::request_bytes(&t.transform(&crate::bytes::text(b))).into_owned()
+        };
+        // Overlong `/` and `.` in two, three and four bytes.
+        assert_eq!(v(b"..\xc0\xafetc"), b"..%u002f\xc0etc");
+        // `C0 EE`: EE does not continue C0, and nothing continues EE.
+        assert_eq!(v(b"\xc0\xee\xc0\xee\xc0\\etc"), b"\\etc");
+        assert_eq!(v(b"\xe0\x80\xaf"), b"%u002f\xe0");
+        assert_eq!(v(b"\xf0\x80\x80\xaf"), b"%u002f\xf0");
+        assert_eq!(v(b"\xc1\x9c"), b"%u005c\xc1");
+        // A lead byte not continued is dropped: `%c0.` is `.`.
+        assert_eq!(v(b"\xc0.\xc0./"), b"../");
+        assert_eq!(v(b"a\xe0"), b"a");
+        // A stray continuation byte, and one from 0xF8, are kept.
+        assert_eq!(v(b"\x80\xff"), b"\x80\xff");
+        // Surrogates keep their first byte.
+        assert_eq!(v(b"\xed\xa0\x80"), b"%ud800\xed");
+        // Valid UTF-8 as before; NUL dropped unless last.
+        assert_eq!(v("\u{e9}\u{1f37a}".as_bytes()), b"%u00e9%u1f37a");
+        assert_eq!(v(b"a\0b\0"), b"ab\0");
     }
 
     #[test]
