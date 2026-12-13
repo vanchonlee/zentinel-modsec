@@ -53,7 +53,12 @@ pub(super) const TYPE_ATTR_INDIRECT: Attribute = 4;
 /// Check if the input contains XSS (`libinjection_xss`).
 #[inline]
 pub fn is_xss(input: &str) -> bool {
-    libinjection_xss(input.as_bytes()) != LIBINJECTION_RESULT_FALSE
+    is_xss_bytes(input.as_bytes())
+}
+
+/// [`is_xss`] on bytes, as libinjection takes them.
+pub fn is_xss_bytes(input: &[u8]) -> bool {
+    libinjection_xss(input) != LIBINJECTION_RESULT_FALSE
 }
 
 /// Detect XSS in input (`libinjection_xss`). libinjection reports no

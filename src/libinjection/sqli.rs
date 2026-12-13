@@ -112,7 +112,12 @@ pub fn sqli_fingerprint(input: &str) -> Option<String> {
 
 /// Detect SQL injection in input (`libinjection_sqli`).
 pub fn detect_sqli(input: &str) -> DetectionResult {
-    let mut state = State::new(input.as_bytes());
+    detect_sqli_bytes(input.as_bytes())
+}
+
+/// [`detect_sqli`] on bytes, as libinjection takes them.
+pub fn detect_sqli_bytes(input: &[u8]) -> DetectionResult {
+    let mut state = State::new(input);
     if state.is_sqli() {
         DetectionResult::detected(state.fingerprint_str())
     } else {
