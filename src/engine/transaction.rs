@@ -482,12 +482,16 @@ impl Transaction {
             // to inspect. An injection payload was blocked in a form body and
             // passed unexamined in a JSON body.
             self.process_json_body();
-        } else {
+        } else if ct_lower.starts_with("application/x-www-form-urlencoded") {
             self.request.parse_form_body();
-            if ct_lower.starts_with("application/x-www-form-urlencoded") {
-                self.request.body_processor = "URLENCODED".to_string();
-            }
+            self.request.body_processor = "URLENCODED".to_string();
         }
+        // Any other body, or one without a Content-Type, is not parsed into
+        // ARGS, as in libmodsecurity v3 (transaction.cc: only multipart and
+        // urlencoded are recognised from the header; any other body type is
+        // left to REQUEST_BODY and ctl:requestBodyProcessor). Parsing a
+        // `text/plain` beacon or a binary body as a form let the ARGS rules
+        // match what ModSecurity never shows them.
 
         self.run_phase(Phase::RequestBody)?;
         Ok(())
@@ -1688,6 +1692,35 @@ mod tests {
 
     fn make_ruleset(rules: &str) -> Arc<CompiledRuleset> {
         Arc::new(CompiledRuleset::from_string(rules).unwrap())
+    }
+
+    /// As libmodsecurity v3: only a form (or multipart, JSON, XML) body is
+    /// parsed into ARGS; a `text/plain` beacon or a body without a
+    /// Content-Type is left to REQUEST_BODY.
+    #[test]
+    fn only_a_form_body_is_parsed_into_args() {
+        let rules = r#"
+            SecRequestBodyAccess On
+            SecRule ARGS:cmd "@contains id" "id:1,phase:2,deny"
+            SecRule REQUEST_BODY "@contains cmd=" "id:2,phase:2,pass,log"
+        "#;
+        let run = |content_type: Option<&str>| {
+            let mut tx = Transaction::new(make_ruleset(rules), 403);
+            tx.process_uri("/", "POST", "HTTP/1.1").unwrap();
+            if let Some(ct) = content_type {
+                tx.add_request_header("Content-Type", ct).unwrap();
+            }
+            tx.process_request_headers().unwrap();
+            tx.append_request_body(b"cmd=id").unwrap();
+            tx.process_request_body().unwrap();
+            (tx.has_intervention(), tx.matched_rules().to_vec())
+        };
+        assert!(run(Some("application/x-www-form-urlencoded")).0);
+        for ct in [Some("text/plain"), Some("application/octet-stream"), None] {
+            let (denied, matched) = run(ct);
+            assert!(!denied, "{ct:?}");
+            assert_eq!(matched, ["2"], "{ct:?}: REQUEST_BODY is still inspected");
+        }
     }
 
     #[test]

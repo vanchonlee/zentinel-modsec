@@ -252,6 +252,11 @@ fn run_stage(m: &ModSecurity, input: &Input) -> Vec<String> {
         if !body.is_empty() && !has("Content-Length") {
             let _ = tx.add_request_header("Content-Length", &body.len().to_string());
         }
+        // As go-ftw does (ftwhttp/request.go): a body without a Content-Type
+        // is sent as a form.
+        if !body.is_empty() && !has("Content-Type") {
+            let _ = tx.add_request_header("Content-Type", "application/x-www-form-urlencoded");
+        }
     }
     if tx.process_request_headers().is_err() {
         return tx.matched_rules().to_vec();
