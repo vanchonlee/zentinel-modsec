@@ -583,11 +583,13 @@ impl Transformation for SqlHexDecode {
 /// request's bytes, and so does this one: the stand-ins of invalid bytes are
 /// read back as their bytes first. As v3 does, a sequence with the shape of
 /// UTF-8 is written as the `%u` of its code point even when it is overlong
-/// (`C0 AF` becomes `%u002f`, which `urlDecodeUni` makes `/`), followed by
-/// its first byte when it is overlong or a surrogate; the first byte of a
-/// sequence cut short or with a byte that does not continue it is dropped;
-/// any other byte from 0x80 up is kept; and NUL is dropped unless it is the
-/// last byte.
+/// (`C0 AF` becomes `%u002f`, which `urlDecodeUni` makes `/`) or a surrogate;
+/// one above U+10FFFF is kept as it is; the first byte of a sequence cut
+/// short or with a byte that does not continue it is dropped; any other byte
+/// from 0x80 up is kept; and NUL is dropped unless it is the last byte.
+///
+/// This is v3.0.19. Up to v3.0.17 the first byte of an overlong sequence or a
+/// surrogate followed its `%u`, which let `etc%c0%afpasswd` past the rules.
 pub struct Utf8ToUnicode;
 
 /// v3's `encode()` in utf8_to_unicode.cc, on bytes.
@@ -623,8 +625,7 @@ fn utf8_to_unicode_v3(input: &[u8]) -> Vec<u8> {
         } else if c & 0xF8 == 0xF0 {
             if c >= 0xF5 {
                 out.push(c);
-            }
-            if left >= 4 && cont(i + 1) && cont(i + 2) && cont(i + 3) {
+            } else if left >= 4 && cont(i + 1) && cont(i + 2) && cont(i + 3) {
                 len = 4;
                 d = (u32::from(c & 0x07) << 18)
                     | (u32::from(input[i + 1] & 0x3F) << 12)
@@ -634,19 +635,11 @@ fn utf8_to_unicode_v3(input: &[u8]) -> Vec<u8> {
         } else {
             out.push(c);
         }
-        if len > 0 {
+        if d > 0x10_FFFF {
+            out.push(c);
+            i += 1;
+        } else if len > 0 {
             write!(&mut out, "%u{d:04x}").expect("writing to a Vec");
-            if (0xD800..=0xDFFF).contains(&d) {
-                out.push(c);
-            }
-            let overlong = match len {
-                4 => d < 0x1_0000,
-                3 => d < 0x800,
-                _ => d < 0x80,
-            };
-            if overlong {
-                out.push(c);
-            }
             i += len;
         } else {
             i += 1;
@@ -946,7 +939,7 @@ mod tests {
     }
 
     /// As ModSecurity v3, on the bytes of the request: overlong sequences
-    /// decode (and keep their first byte), a lead byte that nothing
+    /// decode, a lead byte that nothing
     /// continues is dropped, a stray continuation byte is kept.
     #[test]
     fn utf8_to_unicode_on_bytes_as_v3() {
@@ -955,19 +948,22 @@ mod tests {
             crate::bytes::request_bytes(&t.transform(&crate::bytes::text(b))).into_owned()
         };
         // Overlong `/` and `.` in two, three and four bytes.
-        assert_eq!(v(b"..\xc0\xafetc"), b"..%u002f\xc0etc");
+        assert_eq!(v(b"..\xc0\xafetc"), b"..%u002fetc");
         // `C0 EE`: EE does not continue C0, and nothing continues EE.
         assert_eq!(v(b"\xc0\xee\xc0\xee\xc0\\etc"), b"\\etc");
-        assert_eq!(v(b"\xe0\x80\xaf"), b"%u002f\xe0");
-        assert_eq!(v(b"\xf0\x80\x80\xaf"), b"%u002f\xf0");
-        assert_eq!(v(b"\xc1\x9c"), b"%u005c\xc1");
+        assert_eq!(v(b"\xe0\x80\xaf"), b"%u002f");
+        assert_eq!(v(b"\xf0\x80\x80\xaf"), b"%u002f");
+        assert_eq!(v(b"\xc1\x9c"), b"%u005c");
         // A lead byte not continued is dropped: `%c0.` is `.`.
         assert_eq!(v(b"\xc0.\xc0./"), b"../");
         assert_eq!(v(b"a\xe0"), b"a");
         // A stray continuation byte, and one from 0xF8, are kept.
         assert_eq!(v(b"\x80\xff"), b"\x80\xff");
-        // Surrogates keep their first byte.
-        assert_eq!(v(b"\xed\xa0\x80"), b"%ud800\xed");
+        // Surrogates decode too; above U+10FFFF nothing does.
+        assert_eq!(v(b"\xed\xa0\x80"), b"%ud800");
+        assert_eq!(v(b"\xf4\x8f\xbf\xbf"), b"%u10ffff");
+        assert_eq!(v(b"\xf4\x90\x80\x80"), b"\xf4\x90\x80\x80");
+        assert_eq!(v(b"\xf5\x80\x80\x80"), b"\xf5\x80\x80\x80");
         // Valid UTF-8 as before; NUL dropped unless last.
         assert_eq!(v("\u{e9}\u{1f37a}".as_bytes()), b"%u00e9%u1f37a");
         assert_eq!(v(b"a\0b\0"), b"ab\0");
