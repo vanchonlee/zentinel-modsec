@@ -194,8 +194,8 @@ impl RequestData {
     /// file parts, `multipart_part_headers` with every part header line keyed
     /// by the part name (ModSecurity `MULTIPART_PART_HEADERS` semantics),
     /// `multipart_names` and `multipart_filenames` with the name of every
-    /// part and the filename of every file part (`MULTIPART_NAME`,
-    /// `MULTIPART_FILENAME`), `multipart_filename_charsets` and
+    /// part and its `filename*` and `filename` (`MULTIPART_NAME`,
+    /// `MULTIPART_FILENAME`; both when they differ), `multipart_filename_charsets` and
     /// `multipart_filename_languages` from a `filename*` filename
     /// (`MULTIPART_FILENAME_CHARSET`, `MULTIPART_FILENAME_LANGUAGE`), and
     /// `multipart` with what the strict checks found (the `MULTIPART_*`
@@ -222,18 +222,26 @@ impl RequestData {
                 self.multipart_filename_languages
                     .add(part.name.clone(), language);
             }
-            match part.filename {
-                Some(filename) => {
-                    let size = part.value.len() as u64;
-                    self.files_sizes.add(part.name.clone(), size.to_string());
-                    self.files_combined_size += size;
-                    self.multipart_filenames
-                        .add(part.name.clone(), filename.clone());
-                    self.files.add(part.name, filename);
+            let is_file = part.filename.is_some();
+            // Backends disagree on which one they use, so a pair that differs
+            // is inspected as both
+            let plain = part
+                .filename
+                .filter(|f| part.filename_star.as_ref() != Some(f));
+            for filename in part.filename_star.into_iter().chain(plain) {
+                self.multipart_filenames
+                    .add(part.name.clone(), filename.clone());
+                if is_file {
+                    self.files.add(part.name.clone(), filename);
                 }
-                None => self
-                    .args_post
-                    .add(part.name, crate::bytes::text_from_vec(part.value)),
+            }
+            if is_file {
+                let size = part.value.len() as u64;
+                self.files_sizes.add(part.name, size.to_string());
+                self.files_combined_size += size;
+            } else {
+                self.args_post
+                    .add(part.name, crate::bytes::text_from_vec(part.value));
             }
         }
         self.body_processor = "MULTIPART".to_string();
@@ -364,18 +372,31 @@ impl RequestData {
         // payload written as `UNION&#32;SELECT` would otherwise be split into
         // pieces small enough for every rule to miss.
         let mut text: Vec<String> = Vec::new();
-        let (mut xml_count, mut args_count) = (0usize, 0usize);
-        let mut unresolved_entity: Option<String> = None;
+        let mut xml_budget = ArgumentBudget::new(MAX_XML_ARGS, self.body.len());
+        let mut args_budget = ArgumentBudget::new(MAX_XML_ARGS, self.body.len());
+        // The first thing a backend's parser may read that this one does not.
+        // The rest of the document is still inspected.
+        let mut unread: Option<String> = None;
+        // Whether the document's bytes are UTF-8, unless it declares another
+        // encoding
+        let mut utf8 = true;
+        let mut seen_root = false;
         let mut buf = Vec::new();
 
         macro_rules! cap {
-            ($into:ident, $count:ident, $name:expr, $value:expr) => {
-                if push_xml_arg(&$name, $value, &mut self.$into, &mut $count) {
-                    let msg = xml_limit_message();
+            ($into:ident, $budget:ident, $name:expr, $value:expr) => {{
+                let (name, value): (String, String) = ($name, $value);
+                if !$budget.charge(name.len(), value.len()) {
+                    let msg = format!(
+                        "XML body exceeded processing limits ({MAX_XML_ARGS} values, or {} \
+                         bytes of names and values); only part of the body was inspected",
+                        $budget.bytes
+                    );
                     self.body_error = Some(msg.clone());
                     return Err(msg);
                 }
-            };
+                self.$into.add(name, value);
+            }};
         }
 
         // The body is not well-formed XML, which libxml2 would not read.
@@ -390,6 +411,9 @@ impl RequestData {
         loop {
             match reader.read_event_into(&mut buf) {
                 Ok(Event::Start(e)) => {
+                    if path.is_empty() && std::mem::replace(&mut seen_root, true) {
+                        parse_error!("a second root element");
+                    }
                     if path.len() >= MAX_XML_DEPTH {
                         let msg = format!(
                             "XML body exceeded {MAX_XML_DEPTH} levels of nesting; \
@@ -425,16 +449,25 @@ impl RequestData {
                         if is_namespace_declaration(&attr_name) {
                             continue;
                         }
-                        let value = attr
-                            .decoded_and_normalized_value(
-                                quick_xml::XmlVersion::Implicit1_0,
-                                reader.decoder(),
-                            )
-                            .map(|v| v.into_owned())
-                            .unwrap_or_default();
+                        let value = match attr.decoded_and_normalized_value(
+                            quick_xml::XmlVersion::Implicit1_0,
+                            reader.decoder(),
+                        ) {
+                            Ok(value) => value.into_owned(),
+                            // An entity that is not expanded, or bytes that
+                            // are not UTF-8: inspected as written
+                            Err(error) => {
+                                if utf8 || std::str::from_utf8(&attr.value).is_ok() {
+                                    unread.get_or_insert_with(|| {
+                                        format!("XML attribute '{attr_name}' was not read: {error}")
+                                    });
+                                }
+                                crate::bytes::text(&attr.value)
+                            }
+                        };
                         if into_xml {
                             let name = format!("xml.{}.@{}", path.join("."), attr_name);
-                            cap!(xml, xml_count, name, value);
+                            cap!(xml, xml_budget, name, value);
                         }
                     }
                 }
@@ -443,11 +476,11 @@ impl RequestData {
                         let trimmed = collected.trim();
                         if into_xml && !trimmed.is_empty() && !path.is_empty() {
                             let name = format!("xml.{}", path.join("."));
-                            cap!(xml, xml_count, name, trimmed.to_string());
+                            cap!(xml, xml_budget, name, trimmed.to_string());
                         }
                         if into_args && has_child.last() == Some(&false) {
                             let name = format!("xml.{}", local_path.join("."));
-                            cap!(args_post, args_count, name, collected);
+                            cap!(args_post, args_budget, name, collected);
                         }
                     }
                     path.pop();
@@ -455,11 +488,60 @@ impl RequestData {
                     has_child.pop();
                 }
                 Ok(Event::Text(e)) => {
-                    if let (Some(current), Ok(t)) = (text.last_mut(), e.decode()) {
-                        current.push_str(t.as_ref());
+                    let Some(current) = text.last_mut() else {
+                        // A byte order mark may come before the document
+                        let t = e.as_ref();
+                        let t = t.strip_prefix(b"\xef\xbb\xbf").unwrap_or(t);
+                        if !t.iter().all(u8::is_ascii_whitespace) {
+                            parse_error!("text outside the root element");
+                        }
+                        buf.clear();
+                        continue;
+                    };
+                    match e.decode() {
+                        Ok(t) => current.push_str(t.as_ref()),
+                        Err(error) => {
+                            if utf8 {
+                                unread.get_or_insert_with(|| format!("XML parsing error: {error}"));
+                            }
+                            current.push_str(&crate::bytes::text(e.as_ref()));
+                        }
+                    }
+                }
+                Ok(Event::Decl(e)) => {
+                    match e.version() {
+                        Ok(v) if v.as_ref() == b"1.0" => {}
+                        // 1.1 has other line ends, which this does not read
+                        _ => {
+                            unread.get_or_insert_with(|| {
+                                "XML version is not 1.0; the body may be read differently"
+                                    .to_string()
+                            });
+                        }
+                    }
+                    if let Some(encoding) = e.encoding() {
+                        let name = encoding.map(|n| encoding_name(&n)).unwrap_or_default();
+                        utf8 = name == "UTF8";
+                        if !ASCII_ENCODINGS.contains(&name.as_str()) {
+                            unread.get_or_insert_with(|| {
+                                format!("XML encoding '{name}' is not supported")
+                            });
+                        }
+                    }
+                }
+                Ok(Event::DocType(e)) => {
+                    if has_internal_subset(e.as_ref()) {
+                        // Its entities and default attributes are not read,
+                        // while the application's parser may
+                        unread.get_or_insert_with(|| {
+                            "XML DTD internal subset is not allowed".to_string()
+                        });
                     }
                 }
                 Ok(Event::CData(e)) => {
+                    if text.is_empty() {
+                        parse_error!("CDATA outside the root element");
+                    }
                     // CDATA is text that is deliberately not markup, and a
                     // classic place to hide a payload.
                     if let Some(current) = text.last_mut() {
@@ -481,7 +563,14 @@ impl RequestData {
                             // and content this engine cannot see is content it
                             // cannot inspect -- so say so rather than treat
                             // the document as fully examined.
-                            unresolved_entity.get_or_insert(name);
+                            unread.get_or_insert_with(|| {
+                                format!(
+                                    "XML body references the undeclared or custom entity \
+                                     '&{name};', which is not expanded (expanding it is how XXE \
+                                     and entity-expansion attacks work). Any content it carries \
+                                     was not inspected."
+                                )
+                            });
                         }
                     }
                 }
@@ -506,12 +595,11 @@ impl RequestData {
             return Err(msg);
         }
 
-        if let Some(name) = unresolved_entity {
-            let msg = format!(
-                "XML body references the undeclared or custom entity '&{name};', which is \
-                 not expanded (expanding it is how XXE and entity-expansion attacks work). \
-                 Any content it carries was not inspected."
-            );
+        if !seen_root {
+            parse_error!("no root element");
+        }
+
+        if let Some(msg) = unread {
             self.body_error = Some(msg.clone());
             return Err(msg);
         }
@@ -536,11 +624,126 @@ const MAX_XML_ARGS: usize = 4096;
 /// argument-name length rather than stack depth.
 const MAX_XML_DEPTH: usize = 64;
 
-fn xml_limit_message() -> String {
-    format!(
-        "XML body exceeded {MAX_XML_ARGS} extracted values; only part of the \
-         body was inspected"
-    )
+/// The encodings an XML body may declare, as [`encoding_name`] writes them:
+/// those of libmodsecurity v3.0.19 in which an ASCII byte is that character,
+/// so that what the rules read is what an application reads whichever it
+/// takes. v3 also reads UTF-16 and UCS-4, which quick-xml does not.
+const ASCII_ENCODINGS: &[&str] = &[
+    "UTF8",
+    "USASCII",
+    "ASCII",
+    "ISOLATIN1",
+    "LATIN1",
+    "LATIN2",
+    "LATIN3",
+    "LATIN4",
+    "LATIN5",
+    "LATIN6",
+    "LATIN7",
+    "LATIN8",
+    "LATIN9",
+    "LATIN10",
+    "ISO88591",
+    "ISO88592",
+    "ISO88593",
+    "ISO88594",
+    "ISO88595",
+    "ISO88596",
+    "ISO88597",
+    "ISO88598",
+    "ISO88599",
+    "ISO885910",
+    "ISO885911",
+    "ISO885913",
+    "ISO885914",
+    "ISO885915",
+    "ISO885916",
+    "WINDOWS1250",
+    "WINDOWS1251",
+    "WINDOWS1252",
+    "WINDOWS1253",
+    "WINDOWS1254",
+    "WINDOWS1255",
+    "WINDOWS1256",
+    "WINDOWS1257",
+    "WINDOWS1258",
+    "WINDOWS874",
+    "CP1250",
+    "CP1251",
+    "CP1252",
+    "CP1253",
+    "CP1254",
+    "CP1255",
+    "CP1256",
+    "CP1257",
+    "CP1258",
+    "CP874",
+    "KOI8R",
+    "KOI8U",
+    "TIS620",
+    "EUCJP",
+    "EUCKR",
+    "EUCCN",
+    "GB2312",
+];
+
+/// An encoding's name in upper case and without punctuation.
+fn encoding_name(name: &[u8]) -> String {
+    name.iter()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase() as char)
+        .collect()
+}
+
+/// Whether a DOCTYPE has an internal subset, `[...]`, outside its quoted
+/// identifiers.
+fn has_internal_subset(doctype: &[u8]) -> bool {
+    let mut quote = None;
+    for &c in doctype {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == b'"' || c == b'\'' => quote = Some(c),
+            None if c == b'[' => return true,
+            None => {}
+        }
+    }
+    false
+}
+
+/// What a JSON or XML body may add in arguments.
+///
+/// Each is named by its path, so every leaf repeats the keys of all its
+/// parents: a 64 KiB body with one long key over thousands of values makes
+/// arguments thousands of times its size, which a count of them does not
+/// prevent. The bytes are limited as in libmodsecurity v3.0.19
+/// (`argument_budget.h`): 8 times the body, and at least 64 KiB.
+#[derive(Debug)]
+pub(super) struct ArgumentBudget {
+    arguments: usize,
+    /// Most bytes of names and values
+    pub(super) bytes: usize,
+    used: usize,
+}
+
+impl ArgumentBudget {
+    pub(super) fn new(arguments: usize, body: usize) -> Self {
+        ArgumentBudget {
+            arguments,
+            bytes: body.saturating_mul(8).max(64 * 1024),
+            used: 0,
+        }
+    }
+
+    /// Counts one argument; false when it does not fit.
+    pub(super) fn charge(&mut self, name: usize, value: usize) -> bool {
+        if self.arguments == 0 || name + value > self.bytes - self.used {
+            return false;
+        }
+        self.arguments -= 1;
+        self.used += name + value;
+        true
+    }
 }
 
 /// Resolve an entity reference this engine is willing to expand.
@@ -643,21 +846,6 @@ fn form_decode(component: &str) -> String {
     crate::bytes::text_from_vec(percent_encoding::percent_decode(&raw).collect())
 }
 
-/// Record one extracted XML value. Returns `true` once the cap is hit.
-fn push_xml_arg(
-    name: &str,
-    value: String,
-    args: &mut HashMapCollection,
-    count: &mut usize,
-) -> bool {
-    if *count >= MAX_XML_ARGS {
-        return true;
-    }
-    *count += 1;
-    args.add(name.to_string(), value);
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -726,5 +914,73 @@ mod tests {
             Some("Multipart parsing error: Multipart: Boundary not found in C-T.")
         );
         assert!(req.multipart.as_ref().is_some_and(|f| f.strict_error()));
+    }
+
+    fn xml(body: &[u8]) -> (RequestData, Result<(), String>) {
+        let mut req = RequestData::new();
+        req.append_body(body);
+        let result = req.parse_xml_body(crate::parser::XmlArgsMode::Off);
+        (req, result)
+    }
+
+    /// What libmodsecurity v3.0.19 refuses in an XML body, and what libxml2
+    /// always did: the application's parser may read it otherwise.
+    #[test]
+    fn an_xml_body_read_otherwise_is_an_error() {
+        for body in [
+            &b"<!DOCTYPE a []><a>x</a>"[..],
+            b"<!DOCTYPE a SYSTEM \"x[\" [<!ENTITY e \"y\">]><a>x</a>",
+            b"<?xml version=\"1.1\"?><a>x</a>",
+            b"<?xml version=\"1.0\" encoding=\"UTF-7\"?><a>x</a>",
+            b"<?xml version=\"1.0\" encoding=\"Shift_JIS\"?><a>x</a>",
+            b"<a b=\"&e;\">x</a>",
+            b"<a b=\"\xff\">x</a>",
+            b"<a>\xff</a>",
+            b"text",
+            b"<a/>text",
+            b"<a/><b/>",
+            b"<![CDATA[x]]><a/>",
+            b"<!-- x -->",
+        ] {
+            let (req, result) = xml(body);
+            assert!(result.is_err(), "{}", crate::bytes::text(body));
+            assert!(req.body_error.is_some());
+        }
+    }
+
+    #[test]
+    fn an_ordinary_xml_body_is_no_error() {
+        for body in [
+            &b"\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<a>x</a>\r\n"[..],
+            b"<?xml version='1.0'?><!-- c --><a b=\"&amp;&#65;\">x</a>",
+            b"<!DOCTYPE a PUBLIC \"-//x\" \"http://[::1]/a.dtd\"><a>x</a>",
+            b"<?xml version=\"1.0\" encoding=\"windows-1252\"?><a b=\"\xe9\">\xe9</a>",
+        ] {
+            assert_eq!(xml(body).1, Ok(()), "{}", crate::bytes::text(body));
+        }
+    }
+
+    #[test]
+    fn xml_that_is_not_utf_8_is_still_inspected() {
+        let (req, _) = xml(b"<a b=\"\xff attack\">\xff attack</a>");
+        let values: Vec<_> = req.xml.iter().map(|(_, v)| v.to_string()).collect();
+        assert_eq!(values.len(), 2);
+        assert!(values.iter().all(|v| v.ends_with(" attack")), "{values:?}");
+    }
+
+    #[test]
+    fn long_names_over_many_values_are_limited() {
+        let name = "k".repeat(30_000);
+        let mut req = RequestData::new();
+        req.append_body(format!("{{\"{name}\":[{}1]}}", "1,".repeat(4000)).as_bytes());
+        assert!(req.parse_json_body().is_err());
+        let bytes: usize = req.args_post.iter().map(|(k, v)| k.len() + v.len()).sum();
+        assert!(bytes <= 8 * req.body.len(), "{bytes}");
+        let body = format!("<{name}>{}</{name}>", "<b>1</b>".repeat(500));
+        assert!(xml(body.as_bytes()).1.is_err());
+        // A list under an ordinary key is not
+        let mut req = RequestData::new();
+        req.append_body(format!("{{\"items\":[{}1]}}", "1,".repeat(4000)).as_bytes());
+        assert_eq!(req.parse_json_body(), Ok(()));
     }
 }

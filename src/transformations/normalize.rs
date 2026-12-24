@@ -46,7 +46,8 @@ pub struct Uppercase;
 
 impl Transformation for Uppercase {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        let upper = input.to_uppercase();
+        // A byte that is not ASCII is no letter to v3
+        let upper = input.to_ascii_uppercase();
         if upper == input {
             Cow::Borrowed(input)
         } else {
@@ -115,17 +116,26 @@ impl Transformation for CompressWhitespace {
     }
 }
 
-/// Remove whitespace transformation.
+/// Remove whitespace transformation, as `remove_whitespace.cc`: on bytes,
+/// the ASCII whitespace and the bytes `A0` and `C2` of a no-break space, in
+/// Latin-1 or UTF-8.
 pub struct RemoveWhitespace;
 
 impl Transformation for RemoveWhitespace {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        let result: String = input.chars().filter(|c| !c.is_whitespace()).collect();
-        if result == input {
-            Cow::Borrowed(input)
-        } else {
-            Cow::Owned(result)
+        if self.leaves_unchanged(input) {
+            return Cow::Borrowed(input);
         }
+        let bytes = crate::bytes::request_bytes(input);
+        let kept: Vec<u8> = bytes
+            .iter()
+            .copied()
+            .filter(|&b| !is_ascii_whitespace_char(b) && b != 0xa0 && b != 0xc2)
+            .collect();
+        if kept.len() == bytes.len() {
+            return Cow::Borrowed(input);
+        }
+        Cow::Owned(crate::bytes::text_from_vec(kept))
     }
 
     // ASCII text without whitespace has nothing to remove.
@@ -226,141 +236,49 @@ impl Transformation for TrimRight {
     }
 }
 
-/// libmodsecurity v3's `normalize_path_inplace` (`normalise_path.cc`,
-/// Apache-2.0, Copyright (c) 2015 - 2021 Trustwave Holdings, Inc.), ported
-/// step for step on bytes: empty segments and self-references dropped, a
-/// back-reference removes the segment before it, a relative path keeps the
-/// back-references it cannot resolve (`../.history` stays), and with `win`
-/// a backslash is a separator. Returns v3's `changed`, which a path ending on
-/// a back-reference leaves unset though the value changed (`/a/b/..` is
-/// `/a`): v3 resizes the value whatever it says, as [`normalize_path`] does.
-fn normalize_path_inplace(val: &mut Vec<u8>, win: bool) -> bool {
-    enum Step {
-        Normalize,
-        Copy,
-        SkipCopy,
-    }
-    if val.is_empty() {
-        return false;
-    }
-    let mut changed = false;
-    let end = val.len() - 1;
-    let relative = !(val[0] == b'/' || (win && val[0] == b'\\'));
-    let trailing = val[end] == b'/' || (win && val[end] == b'\\');
-    let (mut src, mut dst) = (0usize, 0usize);
-    let (mut hitroot, mut done) = (false, false);
-
-    while !done && src <= end && dst <= end {
-        // Convert backslash to forward slash on Windows only
-        if win {
-            if val[src] == b'\\' {
-                val[src] = b'/';
-                changed = true;
+/// `normalize_path_inplace` as libmodsecurity v3.0.18 rewrote it
+/// (`normalise_path.cc`): the value is split into segments at `/` (and at
+/// `\\` with `win`); empty and `.` segments go; a `..` segment removes the
+/// one before it, is dropped at the root of an absolute path, and is kept at
+/// the start of a relative one. Only a segment that is exactly `..` counts:
+/// up to v3.0.17 one that ended in two dots did too, so `;cat x..` became
+/// empty and no rule saw it.
+fn normalize_path_bytes(val: &[u8], win: bool) -> Vec<u8> {
+    let is_sep = |c: u8| c == b'/' || (win && c == b'\\');
+    let (Some(&first), Some(&last)) = (val.first(), val.last()) else {
+        return Vec::new();
+    };
+    let absolute = is_sep(first);
+    let mut segments: Vec<&[u8]> = Vec::new();
+    // The leading `..` kept in a relative path
+    let mut up = 0;
+    for segment in val.split(|&c| is_sep(c)) {
+        match segment {
+            b"" | b"." => {}
+            b".." if segments.len() > up => {
+                segments.pop();
             }
-            if src < end && val[src + 1] == b'\\' {
-                val[src + 1] = b'/';
-                changed = true;
+            b".." if absolute => {}
+            b".." => {
+                up += 1;
+                segments.push(segment);
             }
-        }
-        // Always normalize at the end of the input; skip normalization if
-        // this is not the end of the path segment
-        let mut step = Step::Normalize;
-        if src == end {
-            done = true;
-        } else if val[src + 1] != b'/' {
-            step = Step::Copy;
-        }
-        if let Step::Normalize = step {
-            step = Step::Copy;
-            if src != end && val[src] == b'/' {
-                // An empty path segment: the copy takes care of it
-                changed = true;
-            } else if val[src] == b'.' {
-                if dst > 0 && val[dst - 1] == b'.' {
-                    // A back-reference. In a relative path that has hit the
-                    // root, or with no segment before it, it is kept.
-                    if relative && (hitroot || dst <= 2) {
-                        hitroot = true;
-                    } else {
-                        // Remove it and the segment before, not above the root
-                        let mut d = dst as isize - 3;
-                        while d > 0 && val[d as usize] != b'/' {
-                            d -= 1;
-                        }
-                        if d <= 0 {
-                            hitroot = true;
-                            d = 0;
-                            // Leave the root slash of an absolute path that
-                            // ended on a back-reference
-                            if !relative && src == end {
-                                d += 1;
-                            }
-                        }
-                        dst = d as usize;
-                        if done {
-                            step = Step::SkipCopy;
-                        } else {
-                            src += 1;
-                            changed = true;
-                        }
-                    }
-                } else if dst == 0 {
-                    // A relative self-reference: ignored
-                    changed = true;
-                    if done {
-                        step = Step::SkipCopy;
-                    } else {
-                        src += 1;
-                    }
-                } else if val[dst - 1] == b'/' {
-                    // A self-reference: ignored
-                    changed = true;
-                    if done {
-                        step = Step::SkipCopy;
-                    } else {
-                        dst -= 1;
-                        src += 1;
-                    }
-                }
-            } else if dst > 0 {
-                // A regular path segment
-                hitroot = false;
-            }
-        }
-        if let Step::Copy = step {
-            // Skip to the last of several separators
-            if val[src] == b'/' {
-                let old = src;
-                while src < end && (val[src + 1] == b'/' || (win && val[src + 1] == b'\\')) {
-                    src += 1;
-                }
-                if old != src {
-                    changed = true;
-                }
-                // A relative path does not gain a root slash
-                if relative && dst == 0 {
-                    src += 1;
-                    continue;
-                }
-            }
-            val[dst] = val[src];
-            dst += 1;
-            src += 1;
+            _ => segments.push(segment),
         }
     }
-    // No trailing slash the original did not have
-    if !trailing && dst > 0 && val[dst - 1] == b'/' {
-        dst -= 1;
+    let mut out = Vec::with_capacity(val.len());
+    if absolute {
+        out.push(b'/');
     }
-    val.truncate(dst);
-    changed
+    out.extend_from_slice(&segments.join(&b'/'));
+    if is_sep(last) && !segments.is_empty() {
+        out.push(b'/');
+    }
+    out
 }
 
 fn normalize_path(input: &str, win: bool) -> Cow<'_, str> {
-    let mut bytes = input.as_bytes().to_vec();
-    // The value as v3 leaves it, whatever its `changed` says: a path ending
-    // on a back-reference is normalized without setting it
-    normalize_path_inplace(&mut bytes, win);
+    let bytes = normalize_path_bytes(input.as_bytes(), win);
     if bytes == input.as_bytes() {
         Cow::Borrowed(input)
     } else {
@@ -378,15 +296,12 @@ impl Transformation for NormalizePath {
         normalize_path(input, false)
     }
 
-    // `normalize_path_inplace` changes a value only at a repeated separator
-    // or at a `.` that ends a segment: a self-reference (`.`, `/./`), or a
-    // back-reference, which v3 recognizes by the `.` before it alone, so
-    // `ab../cd` is `cd` as surely as `a/../cd`. A backslash is a separator
-    // for `normalizePathWin`. Without those, nothing can change.
+    // Only a repeated separator, a `.` or `..` segment, or (for
+    // `normalizePathWin`) a backslash can change a value.
     fn leaves_unchanged(&self, input: &str) -> bool {
         !input.as_bytes().contains(&b'\\')
             && !contains_pair(input, b"//")
-            && input.split('/').all(|part| !part.ends_with('.'))
+            && input.split('/').all(|part| part != "." && part != "..")
     }
 
     fn name(&self) -> &'static str {
@@ -412,39 +327,58 @@ impl Transformation for NormalizePathWin {
     }
 }
 
-/// Remove comments transformation.
+/// Remove comments transformation, as `remove_comments.cc`: `/* */` and
+/// `<!-- -->` (either end closes either), and from `--` or `#` to the end of
+/// the line, whose line feed stays. A comment left open becomes a space.
 pub struct RemoveComments;
 
 impl Transformation for RemoveComments {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        let mut result = String::new();
+        if self.leaves_unchanged(input) {
+            return Cow::Borrowed(input);
+        }
+        // Only ASCII is removed, or whole comments that start and end with
+        // it, so what is left is text still.
+        let b = input.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
         let mut in_comment = false;
-        let mut chars = input.chars().peekable();
-
-        while let Some(c) = chars.next() {
+        let mut i = 0;
+        while i < b.len() {
+            let rest = &b[i..];
             if in_comment {
-                if c == '*' && chars.peek() == Some(&'/') {
-                    chars.next();
+                if rest.starts_with(b"*/") {
                     in_comment = false;
+                    i += 2;
+                } else if rest.starts_with(b"-->") {
+                    in_comment = false;
+                    i += 3;
+                } else {
+                    i += 1;
                 }
-            } else if c == '/' && chars.peek() == Some(&'*') {
-                chars.next();
+            } else if rest.starts_with(b"/*") {
                 in_comment = true;
+                i += 2;
+            } else if rest.starts_with(b"<!--") {
+                in_comment = true;
+                i += 4;
+            } else if rest.starts_with(b"--") || rest[0] == b'#' {
+                i += memchr::memchr(b'\n', rest).unwrap_or(rest.len());
             } else {
-                result.push(c);
+                out.push(b[i]);
+                i += 1;
             }
         }
-
-        if result == input {
-            Cow::Borrowed(input)
-        } else {
-            Cow::Owned(result)
+        if in_comment {
+            out.push(b' ');
         }
+        Cow::Owned(crate::bytes::text_from_vec(out))
     }
 
-    // A comment opens with `/*`; without one every character is copied.
+    // None of what starts a comment occurs (`<!--` holds a `--`).
     fn leaves_unchanged(&self, input: &str) -> bool {
-        !contains_pair(input, b"/*")
+        !input.as_bytes().contains(&b'#')
+            && !contains_pair(input, b"/*")
+            && !contains_pair(input, b"--")
     }
 
     fn name(&self) -> &'static str {
@@ -452,37 +386,27 @@ impl Transformation for RemoveComments {
     }
 }
 
-/// Replace comments transformation (replaces /* ... */ with space).
+/// Replace comments transformation (replaces /* ... */ with space, and one
+/// left open too, as `replace_comments.cc`).
 pub struct ReplaceComments;
 
 impl Transformation for ReplaceComments {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        let mut result = String::new();
-        let mut in_comment = false;
-        let mut chars = input.chars().peekable();
-        let mut modified = false;
-
-        while let Some(c) = chars.next() {
-            if in_comment {
-                if c == '*' && chars.peek() == Some(&'/') {
-                    chars.next();
-                    in_comment = false;
-                    result.push(' '); // Replace comment with space
-                }
-            } else if c == '/' && chars.peek() == Some(&'*') {
-                chars.next();
-                in_comment = true;
-                modified = true;
-            } else {
-                result.push(c);
-            }
+        let mut result = String::with_capacity(input.len());
+        let mut rest = input;
+        while let Some(open) = rest.find("/*") {
+            result.push_str(&rest[..open]);
+            result.push(' ');
+            rest = match rest[open + 2..].find("*/") {
+                Some(close) => &rest[open + 2 + close + 2..],
+                None => "",
+            };
         }
-
-        if modified {
-            Cow::Owned(result)
-        } else {
-            Cow::Borrowed(input)
+        if result.is_empty() {
+            return Cow::Borrowed(input);
         }
+        result.push_str(rest);
+        Cow::Owned(result)
     }
 
     // A comment opens with `/*`; without one every character is copied.
@@ -500,18 +424,28 @@ pub struct RemoveCommentsChar;
 
 impl Transformation for RemoveCommentsChar {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        // Remove /*, */, --, and #
-        let mut result = input.to_string();
-        result = result.replace("/*", "");
-        result = result.replace("*/", "");
-        result = result.replace("--", "");
-        result = result.replace('#', "");
-
-        if result == input {
-            Cow::Borrowed(input)
-        } else {
-            Cow::Owned(result)
+        if self.leaves_unchanged(input) {
+            return Cow::Borrowed(input);
         }
+        // In one pass from the left, as `remove_comments_char.cc`: what is
+        // left on either side of a removed pair does not form a new one.
+        let b = input.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            let rest = &b[i..];
+            let marker = [&b"/*"[..], b"*/", b"<!--", b"-->", b"--", b"#"]
+                .into_iter()
+                .find(|m| rest.starts_with(m));
+            match marker {
+                Some(m) => i += m.len(),
+                None => {
+                    out.push(b[i]);
+                    i += 1;
+                }
+            }
+        }
+        Cow::Owned(crate::bytes::text_from_vec(out))
     }
 
     // None of the four replaced patterns occurs.
@@ -528,29 +462,30 @@ impl Transformation for RemoveCommentsChar {
 }
 
 /// SQL hex decode transformation, as `sql_hex_decode.cc`: `0x` or `0X`
-/// followed by at least two hex digits starts a run of `0xHH` bytes, and the
-/// run ends at the first position without two more hex digits. Everything
-/// else, an odd trailing digit and a `0x` before fewer than two digits among
-/// it, is copied as it is.
+/// and the hex digits after it are the bytes they write, an odd number of
+/// digits having an implied leading 0 (`0x9` is a tab, as in MySQL).
+/// Everything else is copied as it is.
 pub struct SqlHexDecode;
 
 impl Transformation for SqlHexDecode {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         let raw = crate::bytes::request_bytes(input);
         let b = &*raw;
-        let pair = |i: usize| {
-            let digit = |j: usize| b.get(j).copied().and_then(super::decode::hex_value);
-            Some(digit(i)? * 16 + digit(i + 1)?)
-        };
+        let digit = |j: usize| b.get(j).copied().and_then(super::decode::hex_value);
         let mut result = Vec::with_capacity(b.len());
         let mut modified = false;
         let mut i = 0;
         while i < b.len() {
-            if b[i] == b'0' && matches!(b.get(i + 1), Some(b'x' | b'X')) && pair(i + 2).is_some() {
+            if b[i] == b'0' && matches!(b.get(i + 1), Some(b'x' | b'X')) && digit(i + 2).is_some() {
                 i += 2;
-                while let Some(byte) = pair(i) {
-                    // The byte itself, not the character of its number
-                    result.push(byte);
+                let digits = (i..).take_while(|&j| digit(j).is_some()).count();
+                if digits % 2 == 1 {
+                    result.extend(digit(i));
+                    i += 1;
+                }
+                // The bytes themselves, not the characters of their numbers
+                while let (Some(high), Some(low)) = (digit(i), digit(i + 1)) {
+                    result.push(high * 16 + low);
                     i += 2;
                 }
                 modified = true;
@@ -672,8 +607,8 @@ impl Transformation for CmdLine {
     ///
     /// 1. delete backslashes, double quotes, single quotes and carets, which
     ///    a shell treats as noise but which break naive pattern matching;
-    /// 2. turn commas, semicolons and any run of whitespace into a single
-    ///    space;
+    /// 2. turn any run of commas, semicolons, spaces, tabs and line ends into
+    ///    a single space;
     /// 3. delete a space that immediately precedes `/` or `(`;
     /// 4. lowercase everything else.
     ///
@@ -698,7 +633,7 @@ impl Transformation for CmdLine {
                         pending_space = true;
                     }
                 }
-                c if c.is_whitespace() => {
+                ' ' | '\t' | '\r' | '\n' => {
                     if !pending_space {
                         result.push(' ');
                         pending_space = true;
@@ -714,7 +649,7 @@ impl Transformation for CmdLine {
                 }
                 _ => {
                     pending_space = false;
-                    result.extend(c.to_lowercase());
+                    result.push(c.to_ascii_lowercase());
                 }
             }
         }
@@ -860,26 +795,25 @@ mod tests {
         assert_eq!(&*crate::bytes::request_bytes(&out), b"\xffA \xc3\xa9");
     }
 
-    /// v3 decodes `0x`/`0X` followed by pairs of hex digits and copies the
-    /// rest as it is: an odd trailing digit, and a `0x` before fewer than two
-    /// digits (sql_hex_decode.cc:45-58).
+    /// v3.0.19 gives an odd number of digits a leading 0, and copies a `0x`
+    /// without digits as it is.
     #[test]
     fn sql_hex_decode_copies_what_is_no_pair() {
         let d = |s| SqlHexDecode.transform(s).into_owned();
-        assert_eq!(d("0x00exec"), "\0exec");
-        assert_eq!(d("0x414"), "A4");
-        assert_eq!(d("0x41424"), "AB4");
+        assert_eq!(d("0x00 exec"), "\0 exec");
+        assert_eq!(d("0x414"), "\x04\x14");
+        assert_eq!(d("0x41424"), "\x04\x14$");
         assert_eq!(d("0X4142"), "AB");
-        assert_eq!(d("0x4"), "0x4");
+        assert_eq!(d("0x9"), "\t");
         assert_eq!(d("0x"), "0x");
         assert_eq!(d("0xg1 0X"), "0xg1 0X");
-        assert_eq!(d("a0x41b"), "aAb");
+        assert_eq!(d("a0x41g"), "aAg");
         assert!(!SqlHexDecode.leaves_unchanged("0X41"));
         assert!(SqlHexDecode.leaves_unchanged("0 x41"));
-        assert!(matches!(SqlHexDecode.transform("0x4"), Cow::Borrowed(_)));
+        assert!(matches!(SqlHexDecode.transform("0xg"), Cow::Borrowed(_)));
     }
 
-    /// libmodsecurity v3's normalize_path_inplace, as ported
+    /// libmodsecurity v3.0.19's normalize_path_inplace
     #[test]
     fn paths_normalize_as_modsecurity() {
         let n = |s| NormalizePath.transform(s).into_owned();
@@ -897,21 +831,16 @@ mod tests {
         assert_eq!(w("a\\..\\b"), "b");
         assert_eq!(w("..\\pineapple"), "../pineapple");
         assert_eq!(n("/a/b/"), "/a/b/", "a trailing slash kept");
-        // Ending on a back-reference: v3 leaves `changed` unset but resizes
-        // the value, so the segment before is removed all the same. Its root
-        // slash is kept and then trimmed as a trailing slash the input did
-        // not have, so `/foo/..` is empty (v3's own function gives the same)
         assert_eq!(n("/a/b/.."), "/a");
-        assert_eq!(n("/foo/.."), "");
+        assert_eq!(n("/foo/.."), "/", "the root is never empty");
         assert_eq!(n("a/.."), "");
-        // v3 recognizes a back-reference by the `.` before it alone
-        assert_eq!(n("ab../cd"), "cd");
-        assert_eq!(n("/x/ab../cd"), "/x/cd");
-        assert!(!NormalizePath.leaves_unchanged("ab../cd"));
+        // Only a segment that is exactly `..` is a back-reference
+        assert_eq!(n("ab../cd"), "ab../cd");
+        assert_eq!(n("1;cat x.."), "1;cat x..");
+        assert_eq!(n("../a/../../b"), "../../b");
+        assert!(NormalizePath.leaves_unchanged("ab../cd"));
+        assert!(!NormalizePath.leaves_unchanged("ab/.."));
         assert!(NormalizePath.leaves_unchanged("/a/file.txt/b"));
-        let mut ends_on_back_reference = b"/a/b/..".to_vec();
-        assert!(!normalize_path_inplace(&mut ends_on_back_reference, false));
-        assert_eq!(ends_on_back_reference, b"/a");
     }
 
     /// libmodsecurity v3's ansi_c_sequences_decode_inplace, as ported

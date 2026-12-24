@@ -69,7 +69,7 @@ fn a_repeated_part_header_keeps_the_first_reading_and_is_flagged() {
     );
     let input = b"--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\n\
         Content-Disposition: form-data; name=\"f\"; filename=\"b\"\r\n\r\nabc\r\n--B--\r\n";
-    assert_eq!(matched(&rules, input), ["1", "2", "200003"]);
+    assert_eq!(matched(&rules, input), ["1", "2", "200002", "200003"]);
 }
 
 #[test]
@@ -83,20 +83,22 @@ fn an_extended_filename_is_decoded_and_a_quoted_one_is_a_body_error() {
         r#"form-data; name="f"; filename*=utf-8''evil%3B.txt"#,
         "abc",
     );
-    assert_eq!(matched(&rules, &input), ["1", "2"]);
+    // Backends that do not know `filename*` read a form field, so the part is
+    // no file, and fails the strict check
+    assert_eq!(matched(&rules, &input), ["2", "200003"]);
     // An extended value is not a quoted string: ModSecurity rejects the
     // header, and the part has no filename.
     let input = body(
         r#"form-data; name="f"; filename*="utf-8''evil%3B.txt""#,
         "abc",
     );
-    assert_eq!(matched(&rules, &input), ["200002"]);
+    assert_eq!(matched(&rules, &input), ["3", "200002", "200003"]);
 }
 
 /// ModSecurity v3 (`request_body_processor/multipart.cc`,
 /// `parse_content_disposition`) keys `MULTIPART_FILENAME_CHARSET` and
 /// `MULTIPART_FILENAME_LANGUAGE` by part name, and sets them only when the
-/// part's filename comes from `filename*`, the language only when it is not
+/// part has a `filename*` that is not empty, the language only when it is not
 /// empty.
 const EXTENDED: &str = r#"SecRule MULTIPART_FILENAME:f "@streq my file;.txt" "id:1,phase:2,pass"
 SecRule FILES:f "@streq my file;.txt" "id:2,phase:2,pass"
@@ -113,13 +115,14 @@ fn an_extended_filename_gives_its_charset_and_language_keyed_by_part_name() {
         r#"form-data; name="f"; filename="a.txt"; filename*=UTF-8'en'my%20file%3B.txt"#,
         "abc",
     );
-    assert_eq!(matched(&rules, &input), ["1", "2", "3", "4"]);
+    // Both filenames are there: backends disagree on which one they take
+    assert_eq!(matched(&rules, &input), ["1", "2", "3", "4", "7"]);
     // The language is optional; an empty one is not set
     let input = body(
         r#"form-data; name="f"; filename*=UTF-8''my%20file%3b.txt"#,
         "abc",
     );
-    assert_eq!(matched(&rules, &input), ["1", "2", "3", "6"]);
+    assert_eq!(matched(&rules, &input), ["1", "3", "6", "200003"]);
 }
 
 #[test]
@@ -133,7 +136,7 @@ fn a_plain_or_empty_extended_filename_sets_no_charset_or_language() {
         r#"form-data; name="f"; filename="a.txt"; filename*=UTF-8'en'"#,
         "abc",
     );
-    assert_eq!(matched(&rules, &input), ["5", "6", "7"]);
+    assert_eq!(matched(&rules, &input), ["5", "6", "7", "200003"]);
 }
 
 #[test]
@@ -147,14 +150,14 @@ fn a_malformed_extended_filename_sets_no_charset_or_language() {
         r#"form-data; name="f"; filename*=UTF-8'en'bad%G1.txt"#,
         "abc",
     );
-    assert_eq!(matched(&rules, &input), ["5", "6", "200002"]);
+    assert_eq!(matched(&rules, &input), ["5", "6", "200002", "200003"]);
     // As does an unknown parameter after a valid `filename*` (-11): v3 sets
     // the charset and language only once the whole header has parsed
     let input = body(
         r#"form-data; name="f"; filename*=UTF-8'en'ok.txt; size=3"#,
         "abc",
     );
-    assert_eq!(matched(&rules, &input), ["5", "6", "200002"]);
+    assert_eq!(matched(&rules, &input), ["5", "6", "200002", "200003"]);
     // No closing quote after the language (-17) is invalid quoting as well
     let input = body(r#"form-data; name="f"; filename*=UTF-8'en"#, "abc");
     assert_eq!(matched(&rules, &input), ["5", "6", "200002", "200003", "8"]);

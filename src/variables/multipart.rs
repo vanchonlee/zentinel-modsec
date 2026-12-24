@@ -7,8 +7,17 @@
 //! recommended rule 200003). The body is bytes: a file part is never decoded
 //! as text to be split.
 //!
-//! Lines are read whole; v3 reads them through a 4 KiB buffer, so a part
-//! header line longer than that is an error there and accepted here.
+//! The checks are v3.0.19's, which closed a series of requests that a backend
+//! reads differently from the rules (a `filename*` alone, a boundary inside a
+//! line, a nested multipart part, whitespace around a parameter's `=`, ...).
+//! An error in a part's head is fatal there and stops the parser; here it is
+//! as fatal, but the parts after it are still read, for the rules of a
+//! deployment that does not deny on `REQBODY_ERROR`.
+//!
+//! When `filename` and `filename*` differ, both are in `FILES` and
+//! `MULTIPART_FILENAME`, as in v3. v3 also sets
+//! `TX:MSC_MULTIPART_FILENAME_MISMATCH`, for its recommended rule 200005;
+//! this engine does not.
 //!
 //! Two departures, both where ModSecurity's behaviour is a gap rather than a
 //! semantic: an empty boundary (`boundary=`) is an error here, where v3 stops
@@ -19,6 +28,8 @@
 //!
 //! Ported from the processor in PQCrypta/pqcrypta-proxy's vendored copy of
 //! this crate (Apache-2.0).
+
+use std::collections::HashSet;
 
 /// What the strict checks found, each backing a `MULTIPART_*` variable.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -42,19 +53,23 @@ pub struct MultipartFlags {
     /// A header or boundary line ended in CRLF (with `lf_line`,
     /// `MULTIPART_CRLF_LF_LINES`: mixed line endings).
     pub crlf_line: bool,
-    /// `MULTIPART_INVALID_QUOTING`: single quotes, an unterminated quote, or a
-    /// quote where a separator belongs, in a Content-Disposition.
+    /// `MULTIPART_INVALID_QUOTING`: single quotes, an unterminated quote, a
+    /// quote where a separator belongs, or a value some backends would read
+    /// otherwise for want of quotes, in a Content-Disposition; or an unquoted
+    /// boundary with a character that needs them.
     pub invalid_quoting: bool,
     /// `MULTIPART_INVALID_PART`: a part without a name, a boundary where a
-    /// part's data should begin, or a bad escape in `filename*`.
+    /// part's data should begin or inside a line, a part header that is not
+    /// one, a nested multipart part, or a `filename*` that backends disagree
+    /// on (alone, empty, or in a charset they do not share).
     pub invalid_part: bool,
     /// A part header, or a Content-Disposition parameter, given twice.
     pub duplicate_part_header: bool,
     /// `MULTIPART_FILE_LIMIT_EXCEEDED` (see the module note: never set).
     pub file_limit_exceeded: bool,
     /// `MULTIPART_UNMATCHED_BOUNDARY`: 1 for a line that looks like a
-    /// boundary but is not this body's, 2 for a delimiter after the first
-    /// (as v3 reports it). Not part of the strict error.
+    /// boundary but is not this body's, 2 when a delimiter followed it, so
+    /// that it was most likely a part's data. Not part of the strict error.
     pub unmatched_boundary: u8,
     /// Parsing stopped on an error (v3's `m_flag_error`).
     pub fatal: bool,
@@ -84,13 +99,16 @@ impl MultipartFlags {
 pub struct Part {
     /// The Content-Disposition `name`.
     pub name: String,
-    /// The file name, `filename*` (decoded) over `filename`, for a file part.
+    /// `filename`, when not empty. Only this makes the part a file: a backend
+    /// that does not know `filename*` reads a part with that one alone as a
+    /// form field.
     pub filename: Option<String>,
-    /// The charset of `filename*`, when the file name is that one
+    /// `filename*`, decoded, when not empty.
+    pub filename_star: Option<String>,
+    /// The charset of `filename*`, when that one is not empty
     /// (`MULTIPART_FILENAME_CHARSET`).
     pub filename_charset: Option<String>,
-    /// The language of `filename*`, when the file name is that one and the
-    /// language is not empty (`MULTIPART_FILENAME_LANGUAGE`).
+    /// The language of `filename*`, when neither is empty (`MULTIPART_FILENAME_LANGUAGE`).
     pub filename_language: Option<String>,
     /// The part's content, its framing removed.
     pub value: Vec<u8>,
@@ -125,8 +143,15 @@ impl Multipart {
     }
 }
 
-/// Longest part header v3 accepts, folded lines joined.
+/// Longest part header v3 accepts, folded lines joined; a line, with its
+/// ending, must be shorter.
 const MAX_HEADER: usize = 4096;
+
+/// Most bytes of part names copied into `MULTIPART_PART_HEADERS`, which keeps
+/// one for each header line, as v3's `kRequestBodyNoFilesDefaultLimit`. A
+/// long name and thousands of short lines would otherwise take a thousand
+/// times the body's size.
+const MAX_HEADER_NAMES: usize = 1024 * 1024;
 
 /// Parse a `multipart/form-data` body given its Content-Type.
 pub fn parse(content_type: &str, body: &[u8]) -> Multipart {
@@ -233,6 +258,15 @@ fn boundary(ct: &str, flags: &mut MultipartFlags) -> Result<String, String> {
             return Err("Multipart: Invalid boundary in C-T (characters).".into());
         }
     }
+    // RFC 2046 allows more, but only inside quotes: a backend may end an
+    // unquoted value there, and so use another boundary
+    if !flags.boundary_quoted
+        && !b
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"+_-.".contains(&c))
+    {
+        flags.invalid_quoting = true;
+    }
     Ok(b.to_string())
 }
 
@@ -258,7 +292,8 @@ impl Ending {
 /// The part being read.
 #[derive(Default)]
 struct Current {
-    name: String,
+    /// Empty for `name=""`
+    name: Option<String>,
     filename: Option<Vec<u8>>,
     filename_star: Option<Vec<u8>>,
     /// `filename*`'s charset and language, kept only from a
@@ -267,6 +302,8 @@ struct Current {
     filename_language: Option<String>,
     /// (name, value, the line as received)
     headers: Vec<(String, String, String)>,
+    /// The names in `headers`, in lower case
+    header_names: HashSet<String>,
     value: Vec<u8>,
     in_headers: bool,
     data_read: bool,
@@ -274,6 +311,8 @@ struct Current {
 
 struct Parser<'a> {
     boundary: &'a [u8],
+    /// Finds `--` and the boundary
+    delimiter: memchr::memmem::Finder<'static>,
     mp: &'a mut Multipart,
     current: Option<Current>,
     boundaries: usize,
@@ -281,18 +320,38 @@ struct Parser<'a> {
     /// The previous data line's ending, which belongs to the content only if
     /// another data line follows (before a delimiter it is the delimiter's)
     held: Ending,
+    /// Whether the unmatched boundary was before the first one, where it is
+    /// no part's data
+    unmatched_in_preamble: bool,
+    /// Bytes of part names in `Multipart::part_headers`
+    header_names: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(boundary: &'a str, mp: &'a mut Multipart) -> Self {
         Parser {
             boundary: boundary.as_bytes(),
+            delimiter: memchr::memmem::Finder::new(format!("--{boundary}").as_bytes()).into_owned(),
             mp,
             current: None,
             boundaries: 0,
             complete: false,
             held: Ending::None,
+            unmatched_in_preamble: false,
+            header_names: 0,
         }
+    }
+
+    /// A line that a backend may take for a boundary, but that is not one.
+    fn unmatched(&mut self) {
+        self.mp.flags.unmatched_boundary = 1;
+        self.unmatched_in_preamble |= self.boundaries == 0;
+    }
+
+    /// An error in a part's head.
+    fn invalid_header(&mut self, msg: impl Into<String>) {
+        self.mp.flags.invalid_part = true;
+        self.mp.fatal(msg);
     }
 
     fn run(mut self, body: &[u8]) {
@@ -328,9 +387,7 @@ impl<'a> Parser<'a> {
     /// One line; false when parsing must stop.
     fn line(&mut self, content: &[u8], ending: Ending) -> bool {
         let b = self.boundary;
-        // v3 looks for a boundary in a line of more than three bytes, its
-        // ending included, that starts with `--`
-        if content.len() + ending.bytes().len() > 3 && content.starts_with(b"--") {
+        if content.starts_with(b"--") {
             if content[2..].starts_with(b) {
                 let data_read = self.current.as_ref().is_none_or(|c| c.data_read);
                 if !data_read && self.boundaries > 0 {
@@ -357,11 +414,14 @@ impl<'a> Parser<'a> {
                     self.mp.fatal("Multipart: Invalid boundary (whitespace).");
                     return false;
                 }
-                self.mp.flags.unmatched_boundary = 1;
+                self.unmatched();
             }
-        } else if contains(content, &[b"--", b].concat()) {
-            // Something that resembles the boundary inside the line
-            self.mp.flags.unmatched_boundary = 1;
+        }
+        if content.len() > 1 && self.delimiter.find(&content[1..]).is_some() {
+            // Inside the line: a backend that does not ask for a line break
+            // before the boundary splits the part there
+            self.unmatched();
+            self.mp.flags.invalid_part = true;
         }
         let Some(current) = self.current.as_mut() else {
             // Before the first boundary: ignored, and flagged
@@ -407,7 +467,7 @@ impl<'a> Parser<'a> {
         if self.held == Ending::Lf {
             self.mp.flags.lf_line = true;
         }
-        if self.boundaries > 0 {
+        if self.mp.flags.unmatched_boundary == 1 && !self.unmatched_in_preamble {
             self.mp.flags.unmatched_boundary = 2;
         }
         self.close_part();
@@ -429,18 +489,26 @@ impl<'a> Parser<'a> {
         let Some(c) = self.current.take() else {
             return;
         };
-        for (_, _, line) in &c.headers {
-            self.mp.part_headers.push((c.name.clone(), line.clone()));
+        let name = c.name.unwrap_or_default();
+        for (_, _, line) in c.headers {
+            self.header_names += name.len();
+            if self.header_names > MAX_HEADER_NAMES {
+                self.mp.fatal(format!(
+                    "Multipart: Part names in MULTIPART_PART_HEADERS over {MAX_HEADER_NAMES} bytes."
+                ));
+                break;
+            }
+            self.mp.part_headers.push((name.clone(), line));
         }
-        if c.name.is_empty() {
+        if name.is_empty() {
             self.mp.flags.invalid_part = true;
             return;
         }
-        let star = c.filename_star.filter(|f| !f.is_empty());
-        // v3 sets the charset and language only with the filename from
-        // `filename*`, the language only when not empty
-        // (`parse_content_disposition`, multipart.cc:540-552)
-        let (filename_charset, filename_language) = if star.is_some() {
+        let text = |f: Vec<u8>| (!f.is_empty()).then(|| crate::bytes::text(&f));
+        let filename_star = c.filename_star.and_then(text);
+        // v3 sets the charset and language only with a `filename*`, the
+        // language only when not empty (`parse_content_disposition`)
+        let (filename_charset, filename_language) = if filename_star.is_some() {
             (
                 c.filename_charset,
                 c.filename_language.filter(|l| !l.is_empty()),
@@ -448,10 +516,10 @@ impl<'a> Parser<'a> {
         } else {
             (None, None)
         };
-        let plain = c.filename.filter(|f| !f.is_empty());
         self.mp.parts.push(Part {
-            name: c.name,
-            filename: star.or(plain).map(|f| crate::bytes::text(&f)),
+            name,
+            filename: c.filename.and_then(text),
+            filename_star,
             filename_charset,
             filename_language,
             value: c.value,
@@ -459,14 +527,22 @@ impl<'a> Parser<'a> {
     }
 
     /// v3's `process_part_header`, for one line of a part's head. Errors are
-    /// recorded and parsing goes on, as there.
+    /// recorded and parsing goes on (see the module note).
     fn header(&mut self, content: &[u8], ending: Ending) {
         match ending {
             Ending::Crlf => self.mp.flags.crlf_line = true,
             Ending::Lf | Ending::None => self.mp.flags.lf_line = true,
         }
+        if content.contains(&b'\r') {
+            // Some backends end a header line there
+            self.mp.flags.invalid_part = true;
+        }
+        if content.len() + ending.bytes().len() >= MAX_HEADER {
+            self.invalid_header("Multipart: Part header line over 4096 bytes long.");
+            return;
+        }
         if content.contains(&0) {
-            self.mp.fail("Multipart: Nul byte in part headers.");
+            self.invalid_header("Multipart: Nul byte in part headers.");
             return;
         }
         if content.is_empty() {
@@ -480,8 +556,7 @@ impl<'a> Parser<'a> {
             }
             let current = self.current.as_mut().expect("in a part");
             let Some(last) = current.headers.last_mut() else {
-                self.mp
-                    .fail("Multipart: Invalid part header (folding error).");
+                self.invalid_header("Multipart: Invalid part header (folding error).");
                 return;
             };
             let more = crate::bytes::text(trim_start(content));
@@ -490,24 +565,21 @@ impl<'a> Parser<'a> {
             last.2.push(' ');
             last.2.push_str(&more);
             if last.1.len() > MAX_HEADER {
-                self.mp.fail("Multipart: Part header too long.");
+                self.invalid_header("Multipart: Part header too long.");
             }
             return;
         }
         let Some(colon) = content.iter().position(|&c| c == b':') else {
-            self.mp
-                .fail("Multipart: Invalid part header (colon missing).");
+            self.invalid_header("Multipart: Invalid part header (colon missing).");
             return;
         };
         let name = &content[..colon];
         if name.is_empty() {
-            self.mp
-                .fail("Multipart: Invalid part header (header name missing).");
+            self.invalid_header("Multipart: Invalid part header (header name missing).");
             return;
         }
         if name.iter().any(|&c| !(33..=126).contains(&c)) {
-            self.mp
-                .fail("Multipart: Invalid part header (contains invalid character).");
+            self.invalid_header("Multipart: Invalid part header (contains invalid character).");
             return;
         }
         let name = crate::bytes::text(name);
@@ -515,12 +587,9 @@ impl<'a> Parser<'a> {
             .trim_end_matches(['\r', '\n'])
             .to_string();
         let current = self.current.as_mut().expect("in a part");
-        if current
-            .headers
-            .iter()
-            .any(|(n, _, _)| n.eq_ignore_ascii_case(&name))
-        {
+        if !current.header_names.insert(name.to_ascii_lowercase()) {
             self.mp.flags.duplicate_part_header = true;
+            self.invalid_header(format!("Multipart: Duplicate part header: {name}."));
             return;
         }
         let line = crate::bytes::text(content);
@@ -536,22 +605,40 @@ impl<'a> Parser<'a> {
             .find(|(n, _, _)| n.eq_ignore_ascii_case("content-disposition"))
             .map(|(_, v, _)| v.clone());
         let Some(disposition) = disposition else {
-            self.mp
-                .fail("Multipart: Part missing Content-Disposition header.");
+            self.invalid_header("Multipart: Part missing Content-Disposition header.");
             return;
         };
-        if let Err(rc) = content_disposition(disposition.as_bytes(), current, &mut self.mp.flags) {
+        let content_type = current
+            .headers
+            .iter()
+            .find(|(n, _, _)| n.eq_ignore_ascii_case("content-type"))
+            .is_some_and(|(_, v, _)| is_multipart(&crate::bytes::request_bytes(v)));
+        let parsed = content_disposition(
+            &crate::bytes::request_bytes(&disposition),
+            current,
+            &mut self.mp.flags,
+        );
+        if let Err(rc) = parsed {
             // v3 sets them only once the whole header has parsed
             current.filename_charset = None;
             current.filename_language = None;
-            self.mp.fail(format!(
+            self.invalid_header(format!(
                 "Multipart: Invalid Content-Disposition header ({rc})."
             ));
             return;
         }
-        if current.name.is_empty() {
-            self.mp
-                .fail("Multipart: Content-Disposition header missing name field.");
+        if current.name.as_ref().is_none_or(|n| n.is_empty()) {
+            self.invalid_header("Multipart: Content-Disposition header missing name field.");
+            return;
+        }
+        if parsed == Ok(true) {
+            // A parser that looks for `filename=` misses it
+            self.invalid_header("Multipart: Invalid Content-Disposition header (whitespace).");
+            return;
+        }
+        if content_type {
+            // Not read any deeper, while a backend may unpack its files
+            self.mp.flags.invalid_part = true;
         }
     }
 
@@ -575,8 +662,55 @@ fn trim_start(s: &[u8]) -> &[u8] {
     &s[n..]
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+/// Whether a part's Content-Type is a multipart one, after what backends trim
+/// from its start (control characters and whitespace, Unicode's too).
+fn is_multipart(content_type: &[u8]) -> bool {
+    let skipped = |c: u8| c <= 0x20 || c >= 0x80;
+    let start = content_type.iter().take_while(|&&c| skipped(c)).count();
+    let media = &content_type[start..];
+    media.len() >= 9
+        && media[..9].eq_ignore_ascii_case(b"multipart")
+        && media
+            .get(9)
+            .is_none_or(|&c| c == b'/' || c == b';' || skipped(c))
+}
+
+/// Whether `s` holds an RFC 2047 encoded-word, `=?charset?B?text?=`, which
+/// some backends decode in a field's name.
+fn has_encoded_word(s: &[u8]) -> bool {
+    let Some(last_end) = s.windows(2).rposition(|w| w == b"?=") else {
+        return false;
+    };
+    for p in memchr::memmem::find_iter(s, b"=?") {
+        let Some(q) = memchr::memchr(b'?', &s[p + 2..]).map(|q| p + 2 + q) else {
+            return false;
+        };
+        if s.get(q + 1).is_some_and(|c| b"BbQq".contains(c))
+            && s.get(q + 2) == Some(&b'?')
+            && last_end >= q + 3
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// What backends read alike in an unquoted `name` or `filename`: a token
+/// without `*`, `'`, `{` and `}`.
+fn is_unquoted_value_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"!#$%&+-.^_`|~".contains(&c)
+}
+
+/// Whether a `filename*` is in a charset that backends share, and holds only
+/// bytes they agree on: not 0x80-0x9F under ISO-8859-1, which WHATWG reads as
+/// windows-1252, and nothing above 0x7F under US-ASCII.
+fn filename_star_charset_valid(charset: &str, value: &[u8]) -> bool {
+    match charset.to_ascii_lowercase().as_str() {
+        "utf-8" => true,
+        "iso-8859-1" => !value.iter().any(|c| (0x80..=0x9f).contains(c)),
+        "us-ascii" => value.is_ascii(),
+        _ => false,
+    }
 }
 
 /// RFC 2616's token characters, as v3's `is_token_char`.
@@ -586,12 +720,14 @@ fn is_token_char(c: u8) -> bool {
 
 /// v3's `parse_content_disposition`: `form-data`, then `;`-separated `name`,
 /// `filename` and `filename*` parameters, quoted or tokens. Anything else is
-/// an error, numbered as v3 numbers it.
+/// an error, numbered as v3 numbers it. True when there was whitespace around
+/// a parameter's `=`, which v3 refuses once the header has parsed.
 fn content_disposition(
     v: &[u8],
     part: &mut Current,
     flags: &mut MultipartFlags,
-) -> Result<(), i32> {
+) -> Result<bool, i32> {
+    let mut spaces = false;
     let skip = |p: &mut usize| {
         while *p < v.len() && (v[*p] == b' ' || v[*p] == b'\t') {
             *p += 1;
@@ -603,13 +739,13 @@ fn content_disposition(
     let mut p = "form-data".len();
     skip(&mut p);
     if p == v.len() {
-        return Ok(());
+        return Ok(spaces);
     }
     if v[p] != b';' {
         return Err(-2);
     }
     p += 1;
-    loop {
+    while p < v.len() {
         skip(&mut p);
         if p == v.len() {
             return Err(-3);
@@ -622,12 +758,16 @@ fn content_disposition(
             return Err(-4);
         }
         let param = &v[start..p];
+        let equals = p;
         skip(&mut p);
         if p == v.len() || v[p] != b'=' {
             return Err(-13);
         }
+        spaces |= p != equals;
         p += 1;
+        let after = p;
         skip(&mut p);
+        spaces |= p != after;
         if p == v.len() {
             return Err(-6);
         }
@@ -646,14 +786,21 @@ fn content_disposition(
                 flags.invalid_quoting = true;
             }
             p += 1;
+            if p == v.len() {
+                flags.invalid_quoting = true;
+                return Err(-7);
+            }
             let mut out = Vec::new();
             loop {
                 let Some(&c) = v.get(p) else {
                     flags.invalid_quoting = true;
-                    return Err(-15);
+                    return Err(-10);
                 };
                 if c == b'\\' {
+                    // Backends disagree on what it does in a name
+                    flags.invalid_quoting |= param == b"name";
                     let Some(&n) = v.get(p + 1) else {
+                        flags.invalid_quoting = true;
                         return Err(-8);
                     };
                     if n == quote || n == b'\\' {
@@ -678,45 +825,86 @@ fn content_disposition(
             while p < v.len() && is_token_char(v[p]) {
                 p += 1;
             }
-            v[s..p].to_vec()
+            let value = &v[s..p];
+            if !value.iter().all(|&c| is_unquoted_value_char(c)) {
+                flags.invalid_quoting = true;
+            }
+            value.to_vec()
         };
         if param != b"filename*" && quote != b'"' && value.contains(&b'\'') {
             flags.invalid_quoting = true;
         }
         match param {
             b"name" => {
-                if !part.name.is_empty() {
+                if quote != 0 && has_encoded_word(&value) {
+                    flags.invalid_quoting = true;
+                }
+                if part.name.is_some() {
                     flags.duplicate_part_header = true;
                     return Err(-14);
                 }
-                part.name = crate::bytes::text(&value);
+                part.name = Some(crate::bytes::text(&value));
             }
             b"filename" => {
-                if part.filename.as_ref().is_some_and(|f| !f.is_empty()) {
+                if part.filename.is_some() {
                     flags.duplicate_part_header = true;
                     return Err(-15);
                 }
                 part.filename = Some(value);
             }
             _ => {
-                if part.filename_star.as_ref().is_some_and(|f| !f.is_empty()) {
+                if part.filename_star.is_some() {
                     flags.duplicate_part_header = true;
                     return Err(-15);
+                }
+                let charset = part.filename_charset.as_deref().unwrap_or_default();
+                if !filename_star_charset_valid(charset, &value) {
+                    flags.invalid_part = true;
                 }
                 part.filename_star = Some(value);
             }
         }
+        if p < v.len() {
+            value_end(v, p, param, quote != 0, flags);
+        }
         skip(&mut p);
         if p == v.len() {
-            return Ok(());
+            break;
         }
         if v[p] != b';' {
-            if p > 0 && (v[p - 1] == b'"' || v[p - 1] == b'\'') {
+            if [v[p - 1], v[p]].iter().any(|c| b"\"'".contains(c)) {
                 flags.invalid_quoting = true;
             }
             return Err(-12);
         }
         p += 1;
+    }
+    let plain = part.filename.as_deref().unwrap_or_default();
+    if let Some(star) = &part.filename_star {
+        // RFC 7578 (4.2) does not allow it: a backend that does not know it
+        // reads a form field, or, when it is the empty one, a file
+        flags.invalid_part |= plain.is_empty() || star.is_empty();
+        flags.invalid_part |= star.iter().any(u8::is_ascii_control);
+    }
+    flags.invalid_part |= plain.iter().any(u8::is_ascii_control);
+    Ok(spaces)
+}
+
+/// What follows the value of `name` or `filename`, at `v[p]`: some backends
+/// read it on to the next `;`, or expect the header to end or `; `.
+fn value_end(v: &[u8], p: usize, param: &[u8], quoted: bool, flags: &mut MultipartFlags) {
+    if param == b"filename*" {
+        return;
+    }
+    if param == b"name" && !quoted && (v[p] == b' ' || v[p] == b'\t') {
+        flags.invalid_quoting = true;
+    }
+    let mut rest = trim_start(&v[p..]);
+    if let Some(r) = rest.strip_prefix(b";") {
+        rest = trim_start(r);
+    }
+    if rest.is_empty() || (param == b"filename" && !v[p..].starts_with(b"; ")) {
+        flags.invalid_quoting = true;
     }
 }
 
@@ -733,17 +921,23 @@ fn ext_value(
         *p += 1;
     }
     if *p == start || v.get(*p) != Some(&b'\'') {
+        flags.invalid_quoting |= v.get(*p) == Some(&b'"');
         return Err(-16);
     }
     let charset = crate::bytes::text(&v[start..*p]);
     *p += 1;
     let language = match v[*p..].iter().position(|&c| c == b'\'') {
-        Some(i) => {
+        // An RFC 5646 tag, or nothing
+        Some(i)
+            if v[*p..*p + i]
+                .iter()
+                .all(|c| c.is_ascii_alphanumeric() || *c == b'-') =>
+        {
             let language = crate::bytes::text(&v[*p..*p + i]);
             *p += i + 1;
             language
         }
-        None => {
+        _ => {
             flags.invalid_quoting = true;
             return Err(-17);
         }
@@ -762,6 +956,7 @@ fn ext_value(
             out.push(c);
             *p += 1;
         } else {
+            flags.invalid_quoting |= c == b'"' || c == b'\'';
             return Err(-19);
         }
     }
@@ -964,15 +1159,17 @@ mod tests {
             (r, c, f)
         };
         let (r, c, f) = cd(r#"form-data; name="a\"b"; filename="C:\dir\x.txt""#);
-        assert_eq!(r, Ok(()));
-        assert_eq!(c.name, "a\"b");
+        assert_eq!(r, Ok(false));
+        assert_eq!(c.name.as_deref(), Some("a\"b"));
+        assert!(f.invalid_quoting);
+        let (_, _, f) = cd(r#"form-data; name="ab"; filename="C:\dir\x.txt""#);
         assert_eq!(c.filename.as_deref(), Some(&b"C:\\dir\\x.txt"[..]));
         assert!(!f.invalid_quoting);
         let (r, _, f) = cd("form-data; name='a'");
-        assert_eq!(r, Ok(()));
+        assert_eq!(r, Ok(false));
         assert!(f.invalid_quoting);
         let (r, _, f) = cd(r#"form-data; name="a"#);
-        assert_eq!(r, Err(-15));
+        assert_eq!(r, Err(-10));
         assert!(f.invalid_quoting);
         assert_eq!(cd(r#"form-data; name="a" filename="b""#).0, Err(-12));
         assert_eq!(cd(r#"form-data; name="a"; size=3"#).0, Err(-11));
@@ -981,9 +1178,12 @@ mod tests {
         assert!(f.duplicate_part_header);
         assert_eq!(cd("attachment; name=a").0, Err(-1));
         assert_eq!(cd("form-data name=a").0, Err(-2));
-        assert_eq!(cd("form-data; name=a;").0, Err(-3));
+        assert_eq!(cd("form-data; name=a; ").0, Err(-3));
+        let (r, _, f) = cd("form-data; name=a;");
+        assert_eq!(r, Ok(false));
+        assert!(f.invalid_quoting);
         let (r, c, _) = cd("form-data; name=f; filename*=UTF-8''%E2%82%AC%20rates.txt");
-        assert_eq!(r, Ok(()));
+        assert_eq!(r, Ok(false));
         assert_eq!(
             String::from_utf8(c.filename_star.unwrap()).unwrap(),
             "\u{20ac} rates.txt"
@@ -1044,9 +1244,8 @@ mod tests {
             "\r\n",
         );
         let mp = parse(CT, &b);
-        // 1 for the stray line; the delimiter after it then reports 2, as v3
-        // reports any delimiter after the first
-        assert_ne!(mp.flags.unmatched_boundary, 0);
+        // Followed by a delimiter, so it is most likely the part's data
+        assert_eq!(mp.flags.unmatched_boundary, 2);
         assert!(!mp.flags.strict_error());
         assert_eq!(mp.parts[0].value, b"--Other");
     }
@@ -1104,5 +1303,127 @@ mod tests {
         let mp = parse(CT, b"");
         assert_eq!(mp.error, None);
         assert!(!mp.flags.strict_error());
+    }
+
+    /// What `head` (the lines of a part's head) with the content `value` gives.
+    fn part(head: &str, value: &str) -> Multipart {
+        parse(
+            CT,
+            format!("--XyZ\r\n{head}\r\n\r\n{value}\r\n--XyZ--\r\n").as_bytes(),
+        )
+    }
+
+    /// The requests that ModSecurity v3.0.19 began to refuse: a backend reads
+    /// each otherwise than the rules do.
+    #[test]
+    fn what_a_backend_may_read_otherwise_is_strict() {
+        const CD: &str = "Content-Disposition: form-data; ";
+        for head in [
+            // filename*: alone, empty, in another charset, with a language
+            // that is none
+            "name=\"a\"; filename*=UTF-8''x.php",
+            "name=\"a\"; filename*=UTF-8''",
+            "name=\"a\"; filename=\"x\"; filename*=UTF-8''",
+            "name=\"a\"; filename=\"x\"; filename*=utf-7''x",
+            "name=\"a\"; filename=\"x\"; filename*=iso-8859-1''%80",
+            "name=\"a\"; filename=\"x\"; filename*=us-ascii''%e9",
+            "name=\"a\"; filename=\"x\"; filename*=UTF-8'e;n'x",
+            "name=\"a\"; filename=\"x\"; filename*=\"UTF-8''x\"",
+            "name=\"a\"; filename=\"x\"; filename*=UTF-8''%0d%0ax",
+            // Whitespace around `=`
+            "name=\"a\"; filename= \"x\"",
+            "name=\"a\"; filename =\"x\"",
+            "name= \"a\"",
+            // What an unquoted value, or a name, may not hold
+            "name=\"a\"; filename={x}",
+            "name=a*b",
+            "name=a ; filename=\"x\"",
+            "name=\"a\\b\"",
+            "name=\"=?utf-8?Q?a?=\"",
+            // What follows a value
+            "name=\"a\"; filename=\"x\";",
+            "name=\"a\"; filename=\"x\";filename*=UTF-8''x",
+            "name=\"a\"\"b\"",
+            // Twice, even when the first is empty
+            "name=\"\"; name=\"a\"",
+            "name=\"a\"; filename=\"\"; filename=\"x\"",
+            // Part headers
+            "name=\"a\"\r\nContent-Type: Multipart/mixed; boundary=b",
+            "name=\"a\"\r\nContent-Type: \u{a0}multipart",
+            "name=\"a\"\r\nX: a\rb",
+            "name=\"a\"\r\nno colon",
+            "name=\"a\"\r\nx: 1\r\nX: 2",
+        ] {
+            let mp = part(&format!("{CD}{head}"), "v");
+            assert!(mp.flags.strict_error(), "{head}: {mp:?}");
+        }
+        // A boundary inside a line, which some take without a line break
+        let mp = part(&format!("{CD}name=\"a\""), "v--XyZ");
+        assert!(mp.flags.invalid_part);
+        let long = format!("{CD}name=\"a\"\r\nX: {}", "x".repeat(4096));
+        assert!(part(&long, "v").flags.fatal);
+        let mut f = MultipartFlags::default();
+        boundary("multipart/form-data; boundary=a/b", &mut f).unwrap();
+        assert!(f.invalid_quoting);
+    }
+
+    #[test]
+    fn what_clients_send_is_not_strict() {
+        for head in [
+            "name=\"a\"",
+            "name=a",
+            "name=\"it's (1) [x]\"",
+            "name=\"tên\"; filename=\"ảnh 1.png\"\r\nContent-Type: image/png",
+            "name=\"a\"; filename=\"\"\r\nContent-Type: application/octet-stream",
+            "name=\"a\"; filename=x.txt; filename*=utf-8''x.txt",
+            // .NET
+            "name=a; filename=\"=?utf-8?B?4bqj?=\"; filename*=utf-8''%E1%BA%A3",
+        ] {
+            let mp = part(&format!("Content-Disposition: form-data; {head}"), "--v");
+            assert_eq!(mp.error, None, "{head}");
+            assert!(!mp.flags.strict_error(), "{head}: {mp:?}");
+        }
+        for ct in [
+            "multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxkTrZu0gW",
+            "multipart/form-data; boundary=5f1b_c.d+e",
+        ] {
+            let mut f = MultipartFlags::default();
+            boundary(ct, &mut f).unwrap();
+            assert_eq!(f, MultipartFlags::default());
+        }
+    }
+
+    #[test]
+    fn a_filename_star_alone_is_no_file() {
+        let head = "Content-Disposition: form-data; name=\"a\"; filename*=UTF-8''x.php";
+        let p = &part(head, "v").parts[0];
+        assert_eq!(p.filename, None);
+        assert_eq!(p.filename_star.as_deref(), Some("x.php"));
+    }
+
+    #[test]
+    fn an_unmatched_boundary_in_the_preamble_stays_one() {
+        let mut b = b"--Other\r\n".to_vec();
+        b.extend(ordinary());
+        assert_eq!(parse(CT, &b).flags.unmatched_boundary, 1);
+        assert_eq!(parse(CT, &ordinary()).flags.unmatched_boundary, 0);
+    }
+
+    /// 64 KiB of a long name and short header lines: the name is kept once
+    /// for each.
+    #[test]
+    fn the_copies_of_a_part_name_are_limited() {
+        use std::fmt::Write;
+        let mut head = format!(
+            "Content-Disposition: form-data; name=\"{}\"",
+            "n".repeat(4000)
+        );
+        for i in 0..5000 {
+            write!(head, "\r\n{i:x}:").unwrap();
+        }
+        let mp = part(&head, "v");
+        assert!(mp.flags.fatal);
+        let copied: usize = mp.part_headers.iter().map(|(n, _)| n.len()).sum();
+        assert!(copied <= MAX_HEADER_NAMES);
     }
 }

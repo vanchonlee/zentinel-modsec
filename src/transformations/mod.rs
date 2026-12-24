@@ -139,3 +139,30 @@ impl Transformation for Length {
         "length"
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// What libmodsecurity v3.0.19 itself (the `owasp/modsecurity-crs:nginx`
+    /// image) makes of 60 values for each of 24 transformations, from its log
+    /// of a rule `t:<transformation>,t:hexEncode`.
+    #[test]
+    fn transformations_as_modsecurity_3_0_19() {
+        let bytes = |s: &str| hex::decode(s).unwrap();
+        let mut wrong = Vec::new();
+        for line in include_str!("v3.0.19.txt").lines().skip(1) {
+            let [name, value, want] = line.split(' ').collect::<Vec<_>>()[..] else {
+                panic!("{line}");
+            };
+            let t = super::create_transformation(name).unwrap();
+            let value = crate::bytes::text(&bytes(value));
+            let got = crate::bytes::request_bytes(&t.transform(&value)).into_owned();
+            if got != bytes(want) {
+                wrong.push(format!("{name} {value:?}: {:?}", crate::bytes::text(&got)));
+            }
+            if t.leaves_unchanged(&value) && *t.transform(&value) != *value {
+                wrong.push(format!("{name} {value:?}: said to be unchanged"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+}

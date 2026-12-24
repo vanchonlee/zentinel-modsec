@@ -34,6 +34,7 @@ use std::fmt;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 
 use super::collection::HashMapCollection;
+use super::request::ArgumentBudget;
 
 /// Most arguments extracted from a single JSON body.
 ///
@@ -58,7 +59,7 @@ pub(super) fn flatten_json_body(body: &[u8], args: &mut HashMapCollection) -> Re
     let mut flattener = Flattener {
         path: String::from("json"),
         args,
-        count: 0,
+        budget: ArgumentBudget::new(MAX_JSON_ARGS, body.len()),
         limit_hit: false,
     };
     let mut deserializer = serde_json::Deserializer::from_slice(body);
@@ -72,8 +73,10 @@ pub(super) fn flatten_json_body(body: &[u8], args: &mut HashMapCollection) -> Re
     match parsed {
         Ok(()) => Ok(()),
         Err(_) if flattener.limit_hit => Err(format!(
-            "JSON body exceeded processing limits ({MAX_JSON_ARGS} arguments or \
-             {MAX_JSON_DEPTH} levels of nesting); only part of the body was inspected"
+            "JSON body exceeded processing limits ({MAX_JSON_ARGS} arguments, {} \
+             bytes of names and values or {MAX_JSON_DEPTH} levels of nesting); only part of the \
+             body was inspected",
+            flattener.budget.bytes
         )),
         Err(e) => Err(format!("JSON parsing error: {e}")),
     }
@@ -85,8 +88,8 @@ struct Flattener<'a> {
     /// buffer serves the whole document.
     path: String,
     args: &'a mut HashMapCollection,
-    count: usize,
-    /// Whether parsing stopped at [`MAX_JSON_ARGS`] or [`MAX_JSON_DEPTH`].
+    budget: ArgumentBudget,
+    /// Whether parsing stopped at the budget or [`MAX_JSON_DEPTH`].
     limit_hit: bool,
 }
 
@@ -94,10 +97,9 @@ impl Flattener<'_> {
     /// Add the scalar at the current path. `null` adds an empty value rather
     /// than nothing, so a rule testing for the presence of a key still sees it.
     fn push<E: de::Error>(&mut self, value: String) -> Result<(), E> {
-        if self.count >= MAX_JSON_ARGS {
+        if !self.budget.charge(self.path.len(), value.len()) {
             return Err(self.limit());
         }
-        self.count += 1;
         self.args.add(self.path.clone(), value);
         Ok(())
     }

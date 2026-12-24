@@ -9,6 +9,14 @@ pins (see [`docs/conformance.md`](docs/conformance.md)).
 
 ## [Unreleased]
 
+### Security
+
+- The request body processors and transformations follow libmodsecurity v3.0.19, which closed a series of ways around the rules. The CRS count is unchanged.
+  - Multipart: a part with `filename*` alone is a form field, and `filename` and `filename*` that differ are both in `FILES` and `MULTIPART_FILENAME`. `MULTIPART_STRICT_ERROR` now also covers a `filename*` alone, empty or in another charset than UTF-8, ISO-8859-1 and US-ASCII; a nested multipart part; the boundary inside a line; an unquoted boundary, `name` or `filename` with characters that need quotes; whitespace around a parameter's `=`; a backslash or an encoded-word in `name`; a bare CR in a part header; a second `name` or `filename` after an empty one; and any error in a part's head. `MULTIPART_UNMATCHED_BOUNDARY` is 2 only when a delimiter followed the unmatched line.
+  - XML: an internal DTD subset, a version other than 1.0, an encoding that is no superset of ASCII, text or a second element outside the root, and bytes that are not UTF-8 are body errors.
+  - JSON and XML arguments are limited to 8 times the body's size (at least 64 KiB), and the part names in `MULTIPART_PART_HEADERS` to 1 MiB.
+  - `base64Decode`, `base64DecodeExt`, `cmdLine`, `cssDecode`, `hexDecode`, `htmlEntityDecode`, `normalizePath`, `normalizePathWin`, `removeComments`, `removeCommentsChar`, `removeWhitespace`, `replaceComments`, `sqlHexDecode` and `uppercase` give v3.0.19's output, checked on 1,440 values.
+
 ## [0.20.0] - 2026-12-22
 
 CRS conformance: 5,063 of 5,184 runnable cases, unchanged. Read **Changed**

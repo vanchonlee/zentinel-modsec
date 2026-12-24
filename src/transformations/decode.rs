@@ -136,15 +136,19 @@ impl Transformation for MappedUrlDecodeUni {
 }
 
 /// Base64 decode transformation.
+///
+/// As ModSecurity v3.0.19: what is outside the standard alphabet (padding,
+/// NUL, `-` and `_` too) is skipped. Up to v3.0.17 it ended the decoding or
+/// left the value encoded, which hid it from the rules.
 pub struct Base64Decode;
 
 impl Transformation for Base64Decode {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        use base64::Engine;
-        match base64::engine::general_purpose::STANDARD.decode(input) {
-            Ok(bytes) => Cow::Owned(crate::bytes::text_from_vec(bytes)),
-            Err(_) => Cow::Borrowed(input),
+        if input.is_empty() {
+            return Cow::Borrowed(input);
         }
+        let decoded = base64_decode_forgiving(input.as_bytes(), false);
+        Cow::Owned(crate::bytes::text_from_vec(decoded))
     }
 
     fn name(&self) -> &'static str {
@@ -167,21 +171,17 @@ fn base64_digit(byte: u8) -> Option<u8> {
     }
 }
 
-/// As `Base64::decode_forgiven_engine` (`utils/base64.cc`): the digits of
-/// the standard and of the URL-safe alphabet are decoded and every other
-/// byte is skipped, padding included, so neither a foreign character nor
-/// missing padding keeps a value from being decoded. Digits that do not
-/// fill a byte are dropped. Padding after the first digit of a group, where
-/// no second padding character follows it, leaves nothing.
-fn base64_decode_forgiving(input: &[u8]) -> Vec<u8> {
+/// As `Base64::decodeForgivenTable` (`utils/base64.cc`, v3.0.19): the digits
+/// of the standard alphabet, with `url_safe` those of the URL-safe one too,
+/// are decoded and every other byte is skipped, padding included, so neither
+/// a foreign character nor padding in the wrong place keeps a value from
+/// being decoded. Digits that do not fill a byte are dropped.
+fn base64_decode_forgiving(input: &[u8], url_safe: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len() / 4 * 3 + 2);
     let mut bits = 0u32;
     let mut digits = 0usize;
-    for (at, &byte) in input.iter().enumerate() {
-        if byte == b'=' {
-            if digits % 4 == 1 && input.get(at + 1) != Some(&b'=') {
-                return Vec::new();
-            }
+    for &byte in input {
+        if !url_safe && matches!(byte, b'-' | b'_') {
             continue;
         }
         let Some(digit) = base64_digit(byte) else {
@@ -206,7 +206,7 @@ impl Transformation for Base64DecodeExt {
         }
         // No part of a character that is not ASCII is a digit, so the
         // stand-in of a byte is skipped as the byte would be.
-        let decoded = base64_decode_forgiving(input.as_bytes());
+        let decoded = base64_decode_forgiving(input.as_bytes(), true);
         Cow::Owned(crate::bytes::text_from_vec(decoded))
     }
 
@@ -215,30 +215,26 @@ impl Transformation for Base64DecodeExt {
     }
 }
 
-/// Hex decode transformation.
+/// Hex decode transformation, as `hex_decode.cc`: every two bytes are read
+/// as digits, whatever they are, and an odd last one is dropped.
 pub struct HexDecode;
 
 impl Transformation for HexDecode {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        let mut result = Vec::new();
-        let mut chars = input.chars().peekable();
-
-        while let Some(c1) = chars.next() {
-            if let Some(c2) = chars.next() {
-                let hex = format!("{}{}", c1, c2);
-                if let Ok(byte) = u8::from_str_radix(&hex, 16) {
-                    result.push(byte);
-                } else {
-                    // Invalid hex, keep original
-                    return Cow::Borrowed(input);
-                }
+        // v3's `x2c`
+        let digit = |c: u8| {
+            if c >= b'A' {
+                (c & 0xdf).wrapping_sub(b'A').wrapping_add(10)
             } else {
-                // Odd number of chars
-                return Cow::Borrowed(input);
+                c.wrapping_sub(b'0')
             }
-        }
-
-        Cow::Owned(crate::bytes::text_from_vec(result))
+        };
+        let bytes = crate::bytes::request_bytes(input);
+        let out = bytes
+            .chunks_exact(2)
+            .map(|c| digit(c[0]).wrapping_mul(16).wrapping_add(digit(c[1])))
+            .collect();
+        Cow::Owned(crate::bytes::text_from_vec(out))
     }
 
     fn name(&self) -> &'static str {
@@ -246,17 +242,128 @@ impl Transformation for HexDecode {
     }
 }
 
-/// HTML entity decode transformation.
+/// The named entities of `html_entity_decode.cc` (v3.0.19): every one of the
+/// HTML specification that is a single ASCII character, a no-break space or
+/// a soft hyphen. Those marked `true` are also written without a semicolon,
+/// so a browser reads them at the start of a longer name: `&ltimg` is
+/// `<img`.
+const HTML_ENTITIES: [(&str, u8, bool); 44] = [
+    ("amp", b'&', true),
+    ("apos", b'\'', false),
+    ("ast", b'*', false),
+    ("bsol", b'\\', false),
+    ("colon", b':', false),
+    ("comma", b',', false),
+    ("commat", b'@', false),
+    ("diacriticalgrave", b'`', false),
+    ("dollar", b'$', false),
+    ("equals", b'=', false),
+    ("excl", b'!', false),
+    ("grave", b'`', false),
+    ("gt", b'>', true),
+    ("hat", b'^', false),
+    ("lbrace", b'{', false),
+    ("lbrack", b'[', false),
+    ("lcub", b'{', false),
+    ("lowbar", b'_', false),
+    ("lpar", b'(', false),
+    ("lsqb", b'[', false),
+    ("lt", b'<', true),
+    ("midast", b'*', false),
+    ("nbsp", 0xa0, true),
+    ("newline", b'\n', false),
+    ("nonbreakingspace", 0xa0, false),
+    ("num", b'#', false),
+    ("percnt", b'%', false),
+    ("period", b'.', false),
+    ("plus", b'+', false),
+    ("quest", b'?', false),
+    ("quot", b'"', true),
+    ("rbrace", b'}', false),
+    ("rbrack", b']', false),
+    ("rcub", b'}', false),
+    ("rpar", b')', false),
+    ("rsqb", b']', false),
+    ("semi", b';', false),
+    ("shy", 0xad, true),
+    ("sol", b'/', false),
+    ("tab", b'\t', false),
+    ("underbar", b'_', false),
+    ("verbar", b'|', false),
+    ("vert", b'|', false),
+    ("verticalline", b'|', false),
+];
+
+/// The entity at the start of `s`, which starts with `&`: the byte it writes
+/// and its length without a semicolon. `Err` is how much to copy as it is.
+fn html_entity(s: &[u8]) -> Result<(u8, usize), usize> {
+    let run = |from: usize, is: fn(&u8) -> bool| {
+        s.get(from..)
+            .map_or(0, |t| t.iter().take_while(|b| is(b)).count())
+    };
+    if s.get(1) == Some(&b'#') {
+        let hex = matches!(s.get(2), Some(b'x' | b'X'));
+        let (from, radix, digits) = if hex {
+            (3, 16, run(3, u8::is_ascii_hexdigit))
+        } else {
+            (2, 10, run(2, u8::is_ascii_digit))
+        };
+        if digits == 0 {
+            return Err(from.min(s.len()));
+        }
+        // `strtol`, which stops at the largest long, cut to a byte
+        let code = s[from..from + digits].iter().fold(0i64, |n, &b| {
+            let digit = char::from(b).to_digit(radix).unwrap_or(0);
+            n.saturating_mul(i64::from(radix))
+                .saturating_add(i64::from(digit))
+        });
+        return Ok((code as u8, from + digits));
+    }
+    let len = run(1, u8::is_ascii_alphanumeric);
+    let name = &s[1..1 + len];
+    HTML_ENTITIES
+        .iter()
+        .filter(|(n, _, legacy)| {
+            (n.len() == len || (*legacy && n.len() < len))
+                && name[..n.len()].eq_ignore_ascii_case(n.as_bytes())
+        })
+        .max_by_key(|(n, _, _)| n.len())
+        .map(|(n, byte, _)| (*byte, 1 + n.len()))
+        .ok_or(1 + len)
+}
+
+/// HTML entity decode transformation, as `html_entity_decode.cc`: the
+/// semicolon is optional, and a number is cut to its low byte.
 pub struct HtmlEntityDecode;
 
 impl Transformation for HtmlEntityDecode {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        let decoded = html_escape::decode_html_entities(input);
-        if decoded == input {
-            Cow::Borrowed(input)
-        } else {
-            Cow::Owned(decoded.into_owned())
+        if self.leaves_unchanged(input) {
+            return Cow::Borrowed(input);
         }
+        let bytes = crate::bytes::request_bytes(input);
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut rest = &bytes[..];
+        while let Some(at) = memchr::memchr(b'&', rest) {
+            out.extend_from_slice(&rest[..at]);
+            rest = &rest[at..];
+            match html_entity(rest) {
+                Ok((byte, len)) => {
+                    out.push(byte);
+                    let semicolon = rest.get(len) == Some(&b';');
+                    rest = &rest[len + usize::from(semicolon)..];
+                }
+                Err(len) => {
+                    out.extend_from_slice(&rest[..len]);
+                    rest = &rest[len..];
+                }
+            }
+        }
+        out.extend_from_slice(rest);
+        if out == *bytes {
+            return Cow::Borrowed(input);
+        }
+        Cow::Owned(crate::bytes::text_from_vec(out))
     }
 
     // An entity starts with `&`.
@@ -398,8 +505,8 @@ pub struct CssDecode;
 /// `css_decode_inplace` (`css_decode.cc`) reads them: a backslash and up to
 /// six hexadecimal digits are the low byte of that number (or the ASCII
 /// character of a fullwidth form), and one
-/// whitespace character after the digits belongs to the escape. A backslash
-/// before a line feed goes with the line feed, one before any other
+/// whitespace character (or a CRLF) after the digits belongs to the escape. A
+/// backslash before a newline (LF, CR, CRLF or FF) goes with it, one before any other
 /// character is dropped and the character kept, and one that ends the value
 /// is dropped.
 fn css_decode(input: &[u8], out: &mut Vec<u8>) {
@@ -416,15 +523,23 @@ fn css_decode(input: &[u8], out: &mut Vec<u8>) {
                 .take_while(|b| b.is_ascii_hexdigit())
                 .count();
         if end > start {
-            let space = matches!(input.get(end), Some(b' ' | b'\t'..=b'\r'));
-            i = end + usize::from(space);
+            let space = match input[end..] {
+                [b'\r', b'\n', ..] => 2,
+                [b' ' | b'\t'..=b'\r', ..] => 1,
+                _ => 0,
+            };
+            i = end + space;
             let code = hex_u32(&input[start..end]).expect("one to six hex digits");
             out.push(low_byte(code));
             run = i;
         } else {
-            let line_feed = input.get(start) == Some(&b'\n');
-            run = start + usize::from(line_feed);
-            i = (start + 1).min(input.len());
+            let newline = match input[start..] {
+                [b'\r', b'\n', ..] => 2,
+                [b'\n' | b'\r' | b'\x0c', ..] => 1,
+                _ => 0,
+            };
+            run = start + newline;
+            i = (start + newline.max(1)).min(input.len());
         }
     }
     out.extend_from_slice(&input[run..]);
@@ -533,9 +648,9 @@ mod tests {
             (b"/w.\xffCA", b"\xff\0\x80"),
             (b"_wCA", b"\xff\0\x80"),
             (b"-_-_", b"\xfb\xff\xbf"),
-            (b"Y=Q", b""),
-            (b"YWJjZ=", b""),
-            (b"Y==Q", b""),
+            (b"Y=Q", b"a"),
+            (b"YWJjZ=", b"abc"),
+            (b"Y==Q", b"a"),
             (b"??", b""),
         ] {
             let input = crate::bytes::text(input);
