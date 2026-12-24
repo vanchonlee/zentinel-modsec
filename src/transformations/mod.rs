@@ -162,6 +162,10 @@ mod tests {
             if t.leaves_unchanged(&value) && *t.transform(&value) != *value {
                 wrong.push(format!("{name} {value:?}: said to be unchanged"));
             }
+            // The pipeline takes a borrowed value for the unchanged one
+            if matches!(t.transform(&value), std::borrow::Cow::Borrowed(same) if same != value) {
+                wrong.push(format!("{name} {value:?}: borrowed and changed"));
+            }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
