@@ -7,6 +7,7 @@ pub mod intervention;
 mod operand_macro;
 pub mod phase;
 mod plan;
+pub(crate) mod prefilter;
 pub mod ruleset;
 pub mod scoring;
 pub mod transaction;

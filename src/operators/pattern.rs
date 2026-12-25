@@ -220,6 +220,16 @@ impl Operator for RxOperator {
         Some(self.requirements.widths())
     }
 
+    fn byte_pattern(&self) -> Option<String> {
+        (!self.syntax.unicode).then(|| byte_escapes(&self.pattern_str).into_owned())
+    }
+
+    fn needed_literals(&self) -> Vec<std::collections::BTreeSet<Vec<u8>>> {
+        parse(&self.pattern_str)
+            .map(|(hir, _)| crate::engine::prefilter::conjuncts(&hir))
+            .unwrap_or_default()
+    }
+
     fn execute(&self, value: &str) -> OperatorResult {
         // The request's bytes: a byte that was not UTF-8 as itself
         let haystack = crate::bytes::request_bytes(value);
@@ -404,6 +414,10 @@ impl Operator for PmOperator {
             }
         }
         Some((token, dotted, alphanumeric))
+    }
+
+    fn needed_literals(&self) -> Vec<std::collections::BTreeSet<Vec<u8>>> {
+        crate::engine::prefilter::phrases(&self.patterns)
     }
 
     fn execute(&self, value: &str) -> OperatorResult {

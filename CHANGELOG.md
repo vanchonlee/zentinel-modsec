@@ -9,6 +9,11 @@ pins (see [`docs/conformance.md`](docs/conformance.md)).
 
 ## [Unreleased]
 
+### Changed
+
+- Long values are inspected faster. A phase transforms each value of the request once per distinct step, however many rules share it, and reads each text that comes out once for the literals the rules' patterns cannot match without; only rules whose literals occur run on it. What matches, in which order and with what data, is unchanged. With all of CRS at paranoia level 1, 10 KiB of cookies take 0.58 ms instead of 3.17 ms, a 10 KiB form 0.45 ms instead of 2.09 ms, and a 10 KiB JSON body 0.99 ms instead of 3.36 ms. A request with only short values takes as long as before, within 10%; one with thousands of tiny arguments can take half as long again (4,000 of one letter: 6.9 ms, was 4.4 ms). Loading a ruleset takes longer (CRS: 85 ms, was 50 ms).
+- `@detectSQLi` looks its keywords up in a hash table, and `@detectXSS` returns at once for a value without `<` and `=`, which no finding of libinjection can do without.
+
 ### Security
 
 - The request body processors and transformations follow libmodsecurity v3.0.19, which closed a series of ways around the rules. The CRS count is unchanged.
