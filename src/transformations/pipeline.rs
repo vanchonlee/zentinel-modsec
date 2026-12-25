@@ -51,6 +51,11 @@ impl TransformationPipeline {
         Ok(Self { transformations })
     }
 
+    /// The transformations, first to last.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Arc<dyn Transformation>> {
+        self.transformations.iter()
+    }
+
     /// Add a transformation to the pipeline.
     pub fn add(&mut self, transformation: Arc<dyn Transformation>) {
         self.transformations.push(transformation);

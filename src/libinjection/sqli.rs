@@ -131,6 +131,7 @@ fn in_set(set: &[u8], ch: u8) -> bool {
 }
 
 /// `strlenspn`: length of the prefix made only of bytes in `accept`.
+#[inline]
 fn strlenspn(s: &[u8], accept: &[u8]) -> usize {
     s.iter()
         .position(|&c| !in_set(accept, c))
@@ -179,7 +180,52 @@ fn cstrcasecmp(a: &[u8], b: &[u8], n: usize) -> i32 {
 }
 
 /// `bsearch_keyword_type`: the keyword/fingerprint table lookup.
+///
+/// The C code searches the sorted table by comparing whole keywords; the same
+/// answer comes from a hash of the upper-cased word.
 fn lookup_word(key: &[u8], len: usize) -> u8 {
+    struct Table {
+        slots: Vec<u16>,
+        longest: usize,
+    }
+    fn slot(word: impl Iterator<Item = u8>) -> usize {
+        let h = word.fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        (h ^ (h >> 29)) as usize % SLOTS
+    }
+    const SLOTS: usize = 1 << 15;
+    static TABLE: std::sync::OnceLock<Table> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut slots = vec![u16::MAX; SLOTS];
+        for (i, (word, _)) in SQL_KEYWORDS.iter().enumerate() {
+            let mut at = slot(word.iter().copied());
+            while slots[at] != u16::MAX {
+                at = (at + 1) % SLOTS;
+            }
+            slots[at] = i as u16;
+        }
+        let longest = SQL_KEYWORDS.iter().map(|(w, _)| w.len()).max().unwrap_or(0);
+        Table { slots, longest }
+    });
+    if len == 0 || len > table.longest {
+        return CHAR_NULL;
+    }
+    let Some(key) = key.get(..len) else {
+        return CHAR_NULL;
+    };
+    let mut at = slot(key.iter().map(u8::to_ascii_uppercase));
+    while let Some((word, kind)) = SQL_KEYWORDS.get(usize::from(table.slots[at])) {
+        if word.eq_ignore_ascii_case(key) {
+            return *kind;
+        }
+        at = (at + 1) % SLOTS;
+    }
+    CHAR_NULL
+}
+
+#[cfg(test)]
+fn lookup_word_c(key: &[u8], len: usize) -> u8 {
     let mut left = 0;
     let mut right = SQL_KEYWORDS.len() - 1;
     while left < right {
@@ -657,10 +703,22 @@ impl<'a> State<'a> {
     fn parse_word(&mut self) -> usize {
         let s = self.s;
         let pos = self.pos;
-        let wlen = strlencspn(
-            &s[pos..],
-            b" []{}<>:\\?=@!#~+-*/&|^%(),';\t\n\x0b\x0c\r\"\xa0",
-        );
+        const ENDS_WORD: [bool; 256] = {
+            let set = b" []{}<>:\\?=@!#~+-*/&|^%(),';\t\n\x0b\x0c\r\"\xa0";
+            let mut t = [false; 256];
+            t[0] = true;
+            let mut i = 0;
+            while i < set.len() {
+                t[set[i] as usize] = true;
+                i += 1;
+            }
+            t
+        };
+        let rest = &s[pos..];
+        let wlen = rest
+            .iter()
+            .position(|&c| ENDS_WORD[usize::from(c)])
+            .unwrap_or(rest.len());
         self.cur().assign(TYPE_BAREWORD, pos, wlen, &s[pos..]);
 
         // "SELECT.1" or SELECT`column`: split at a '.' or '`' that follows a
@@ -1498,6 +1556,27 @@ fn is_backslash_escaped(s: &[u8], q: usize, start: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hash_finds_what_the_search_finds() {
+        for (word, _) in SQL_KEYWORDS.iter() {
+            let lower = word.to_ascii_lowercase();
+            for key in [
+                word.to_vec(),
+                lower.clone(),
+                [&lower[..], b"x"].concat(),
+                lower[1..].to_vec(),
+            ] {
+                for len in 0..=key.len() + 1 {
+                    assert_eq!(
+                        lookup_word(&key, len),
+                        lookup_word_c(&key, len),
+                        "{key:?} {len}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_classic_injection() {

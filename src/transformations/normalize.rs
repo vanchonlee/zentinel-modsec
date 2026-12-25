@@ -138,6 +138,12 @@ impl Transformation for RemoveWhitespace {
         Cow::Owned(crate::bytes::text_from_vec(kept))
     }
 
+    fn transform_bytes(&self, input: &[u8]) -> Option<Vec<u8>> {
+        let mut kept = input.to_vec();
+        kept.retain(|&b| !is_ascii_whitespace_char(b) && b != 0xa0 && b != 0xc2);
+        (kept.len() != input.len()).then_some(kept)
+    }
+
     // ASCII text without whitespace has nothing to remove.
     fn leaves_unchanged(&self, input: &str) -> bool {
         input
@@ -409,6 +415,24 @@ impl Transformation for ReplaceComments {
         Cow::Owned(result)
     }
 
+    fn transform_bytes(&self, input: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut rest = input;
+        while let Some(open) = memchr::memmem::find(rest, b"/*") {
+            out.extend_from_slice(&rest[..open]);
+            out.push(b' ');
+            rest = match memchr::memmem::find(&rest[open + 2..], b"*/") {
+                Some(close) => &rest[open + 2 + close + 2..],
+                None => b"",
+            };
+        }
+        if out.is_empty() {
+            return None;
+        }
+        out.extend_from_slice(rest);
+        Some(out)
+    }
+
     // A comment opens with `/*`; without one every character is copied.
     fn leaves_unchanged(&self, input: &str) -> bool {
         !contains_pair(input, b"/*")
@@ -659,6 +683,35 @@ impl Transformation for CmdLine {
         } else {
             Cow::Owned(result)
         }
+    }
+
+    // Every character it reacts to is ASCII, so it is the same on bytes
+    fn transform_bytes(&self, input: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(input.len());
+        let mut pending_space = false;
+        for &b in input {
+            match b {
+                b'\\' | b'"' | b'\'' | b'^' => {}
+                b',' | b';' | b' ' | b'\t' | b'\r' | b'\n' => {
+                    if !pending_space {
+                        out.push(b' ');
+                        pending_space = true;
+                    }
+                }
+                b'/' | b'(' => {
+                    if pending_space {
+                        out.pop();
+                    }
+                    pending_space = false;
+                    out.push(b);
+                }
+                _ => {
+                    pending_space = false;
+                    out.push(b.to_ascii_lowercase());
+                }
+            }
+        }
+        (out != input).then_some(out)
     }
 
     // The four steps of `transform`, as a test for ASCII text that none of

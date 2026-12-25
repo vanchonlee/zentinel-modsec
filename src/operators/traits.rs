@@ -59,6 +59,18 @@ pub trait Operator: Send + Sync {
         None
     }
 
+    /// Sets of ASCII-lowercase literals of which every match needs one each,
+    /// read from the request's bytes. Empty when nothing useful is known.
+    fn needed_literals(&self) -> Vec<std::collections::BTreeSet<Vec<u8>>> {
+        Vec::new()
+    }
+
+    /// The regular expression the operator searches the request's bytes for,
+    /// as the `regex` crate reads it outside Unicode mode.
+    fn byte_pattern(&self) -> Option<String> {
+        None
+    }
+
     /// Get the operator name.
     fn name(&self) -> &'static str;
 

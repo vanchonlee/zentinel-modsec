@@ -70,9 +70,8 @@ pub(crate) fn text_from_vec(bytes: Vec<u8>) -> String {
 /// Whether `s` may hold a stand-in: their UTF-8 is `EF 9E xx` or `EF 9F xx`.
 #[inline]
 fn may_hold_stand_in(s: &str) -> bool {
-    s.as_bytes()
-        .windows(2)
-        .any(|w| w[0] == 0xEF && (w[1] == 0x9E || w[1] == 0x9F))
+    memchr::memchr_iter(0xEF, s.as_bytes())
+        .any(|i| matches!(s.as_bytes().get(i + 1), Some(0x9E | 0x9F)))
 }
 
 /// The bytes `s` stands for: its own UTF-8, borrowed, unless it holds a
@@ -90,6 +89,15 @@ pub(crate) fn request_bytes(s: &str) -> Cow<'_, [u8]> {
         }
     }
     Cow::Owned(out)
+}
+
+/// `bytes` as an operator reads them once a transformation made them: the
+/// UTF-8 of a stand-in is the byte it stands for from then on.
+pub(crate) fn settled(bytes: Vec<u8>) -> Vec<u8> {
+    if !memchr::memchr_iter(0xEF, &bytes).any(|i| matches!(bytes.get(i + 1), Some(0x9E | 0x9F))) {
+        return bytes;
+    }
+    request_bytes(&text_from_vec(bytes)).into_owned()
 }
 
 #[cfg(test)]
@@ -112,6 +120,12 @@ mod tests {
         assert_eq!(text(s.as_bytes()), s);
         assert!(matches!(text_cow(s.as_bytes()), Cow::Borrowed(_)));
         assert!(matches!(request_bytes(s), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn made_bytes_settle_as_they_are_read() {
+        assert_eq!(settled(b"a\xef\x9e\x80b".to_vec()), b"a\x80b");
+        assert_eq!(settled(b"\xef\xbf\xbd\xff".to_vec()), b"\xef\xbf\xbd\xff");
     }
 
     #[test]

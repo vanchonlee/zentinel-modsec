@@ -33,6 +33,15 @@ pub trait Transformation: Send + Sync {
         false
     }
 
+    /// The transformation on the request's bytes (crate::bytes); `None` when
+    /// it leaves them as they are.
+    fn transform_bytes(&self, input: &[u8]) -> Option<Vec<u8>> {
+        match self.transform(&crate::bytes::text_cow(input)) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(new) => Some(crate::bytes::request_bytes(&new).into_owned()),
+        }
+    }
+
     /// Get the transformation name.
     fn name(&self) -> &'static str;
 }

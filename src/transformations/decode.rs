@@ -19,8 +19,11 @@ pub(super) fn hex_value(c: u8) -> Option<u8> {
 /// the value nor `@validateUtf8Encoding` loses them. `None` when nothing was
 /// decoded.
 fn url_decode(input: &str, unicode: bool, map: Option<&UnicodeMap>) -> Option<String> {
-    let raw = crate::bytes::request_bytes(input);
-    let b = &*raw;
+    url_decode_bytes(&crate::bytes::request_bytes(input), unicode, map)
+        .map(crate::bytes::text_from_vec)
+}
+
+fn url_decode_bytes(b: &[u8], unicode: bool, map: Option<&UnicodeMap>) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(b.len());
     let mut changed = false;
     let mut i = 0;
@@ -70,7 +73,7 @@ fn url_decode(input: &str, unicode: bool, map: Option<&UnicodeMap>) -> Option<St
             }
         }
     }
-    changed.then(|| crate::bytes::text_from_vec(out))
+    changed.then_some(out)
 }
 
 /// URL decode transformation.
@@ -84,6 +87,10 @@ pub struct UrlDecode;
 impl Transformation for UrlDecode {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         url_decode(input, false, None).map_or(Cow::Borrowed(input), Cow::Owned)
+    }
+
+    fn transform_bytes(&self, input: &[u8]) -> Option<Vec<u8>> {
+        url_decode_bytes(input, false, None)
     }
 
     // Only `%` and `+` are changed.
@@ -106,6 +113,10 @@ impl Transformation for UrlDecodeUni {
         url_decode(input, true, None).map_or(Cow::Borrowed(input), Cow::Owned)
     }
 
+    fn transform_bytes(&self, input: &[u8]) -> Option<Vec<u8>> {
+        url_decode_bytes(input, true, None)
+    }
+
     // Every character but `%` and `+` is copied.
     fn leaves_unchanged(&self, input: &str) -> bool {
         !input.as_bytes().contains(&b'%') && !input.as_bytes().contains(&b'+')
@@ -124,6 +135,10 @@ pub(crate) struct MappedUrlDecodeUni(pub(crate) Arc<UnicodeMap>);
 impl Transformation for MappedUrlDecodeUni {
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         url_decode(input, true, Some(&self.0)).map_or(Cow::Borrowed(input), Cow::Owned)
+    }
+
+    fn transform_bytes(&self, input: &[u8]) -> Option<Vec<u8>> {
+        url_decode_bytes(input, true, Some(&self.0))
     }
 
     fn leaves_unchanged(&self, input: &str) -> bool {
@@ -151,6 +166,11 @@ impl Transformation for Base64Decode {
         Cow::Owned(crate::bytes::text_from_vec(decoded))
     }
 
+    fn transform_bytes(&self, input: &[u8]) -> Option<Vec<u8>> {
+        // A byte that is not ASCII is skipped, in either form
+        (!input.is_empty()).then(|| base64_decode_forgiving(input, false))
+    }
+
     fn name(&self) -> &'static str {
         "base64Decode"
     }
@@ -160,7 +180,7 @@ impl Transformation for Base64Decode {
 pub struct Base64DecodeExt;
 
 /// The value of a digit of either base64 alphabet.
-fn base64_digit(byte: u8) -> Option<u8> {
+const fn base64_digit(byte: u8) -> Option<u8> {
     match byte {
         b'A'..=b'Z' => Some(byte - b'A'),
         b'a'..=b'z' => Some(byte - b'a' + 26),
@@ -180,13 +200,22 @@ fn base64_decode_forgiving(input: &[u8], url_safe: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len() / 4 * 3 + 2);
     let mut bits = 0u32;
     let mut digits = 0usize;
+    const DIGITS: [u8; 256] = {
+        let mut t = [0xff; 256];
+        let mut b = 0;
+        while b < 256 {
+            if let Some(digit) = base64_digit(b as u8) {
+                t[b] = digit;
+            }
+            b += 1;
+        }
+        t
+    };
     for &byte in input {
-        if !url_safe && matches!(byte, b'-' | b'_') {
+        let digit = DIGITS[usize::from(byte)];
+        if digit == 0xff || (!url_safe && matches!(byte, b'-' | b'_')) {
             continue;
         }
-        let Some(digit) = base64_digit(byte) else {
-            continue;
-        };
         bits = (bits << 6) | u32::from(digit);
         digits += 1;
         match digits % 4 {
@@ -486,6 +515,14 @@ impl Transformation for JsDecode {
             return Cow::Borrowed(input);
         }
         Cow::Owned(decode_escapes(input, js_decode))
+    }
+
+    fn transform_bytes(&self, input: &[u8]) -> Option<Vec<u8>> {
+        input.contains(&b'\\').then(|| {
+            let mut out = Vec::with_capacity(input.len());
+            js_decode(input, &mut out);
+            out
+        })
     }
 
     // Every character but `\` is copied.

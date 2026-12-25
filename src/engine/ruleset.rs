@@ -20,6 +20,7 @@ use crate::transformations::{TransformationPipeline, UnicodeMap};
 use super::operand_macro;
 use super::phase::Phase;
 use super::plan::RulePlan;
+use super::prefilter::Prefilter;
 use super::transaction::InitialState;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -223,6 +224,8 @@ pub struct CompiledRuleset {
     initial_state: Option<InitialState>,
     /// A plan for every rule, by phase and position.
     plans: HashMap<Phase, Vec<RulePlan>>,
+    /// What finds the rules of a phase that cannot match a value.
+    prefilters: HashMap<Phase, Prefilter>,
     /// The `SecComponentSignature` names, in the order written.
     components: Vec<String>,
 }
@@ -253,6 +256,7 @@ impl CompiledRuleset {
             body_config: super::body::BodyConfig::default(),
             initial_state: None,
             plans: HashMap::new(),
+            prefilters: HashMap::new(),
             components: Vec::new(),
         }
     }
@@ -549,6 +553,13 @@ impl CompiledRuleset {
                 (*phase, plans)
             })
             .collect();
+        for phase in [Phase::RequestHeaders, Phase::RequestBody] {
+            let rules = ruleset.rules.for_phase(phase);
+            let dormant = dormant(rules, ruleset.plans_for_phase(phase));
+            if let Some(filter) = Prefilter::of(rules, &dormant) {
+                ruleset.prefilters.insert(phase, filter);
+            }
+        }
 
         Ok(ruleset)
     }
@@ -561,6 +572,18 @@ impl CompiledRuleset {
     /// The plans of a phase's rules, by position.
     pub(super) fn plans_for_phase(&self, phase: Phase) -> &[RulePlan] {
         self.plans.get(&phase).map_or(&[], Vec::as_slice)
+    }
+
+    /// The filter of a phase, when it has rules to filter.
+    pub(super) fn prefilter_for_phase(&self, phase: Phase) -> Option<&Prefilter> {
+        self.prefilters.get(&phase)
+    }
+
+    /// This ruleset with no filter, so that every rule runs on every value.
+    #[cfg(test)]
+    pub(super) fn without_prefilters(mut self) -> Self {
+        self.prefilters.clear();
+        self
     }
 
     /// This ruleset with no plans, so that every rule resolves its targets
@@ -1585,6 +1608,33 @@ fn extract_transformations(
     } else {
         TransformationPipeline::from_names_with_unicode_map(&names, unicode_map)
     }
+}
+
+/// The rules a phase jumps over whenever the variables the ruleset set at the
+/// start still have their values, such as those above the paranoia level.
+fn dormant(rules: &[CompiledRule], plans: &[RulePlan]) -> Vec<bool> {
+    let mut out = vec![false; rules.len()];
+    let mut i = 0;
+    while i < rules.len() {
+        let target = plans[i]
+            .shared_comparison
+            .as_ref()
+            .filter(|c| {
+                c.record.is_some()
+                    && matches!(
+                        rules[i].on_match.flow,
+                        crate::actions::FlowOutcome::SkipAfter(_)
+                    )
+            })
+            .and(rules[i].skip_after_index)
+            .filter(|&t| t > i);
+        i += 1;
+        if let Some(target) = target {
+            out[i..target].fill(true);
+            i = target;
+        }
+    }
+    out
 }
 
 #[cfg(test)]

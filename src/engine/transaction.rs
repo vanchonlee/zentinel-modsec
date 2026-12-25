@@ -16,6 +16,7 @@ use super::intervention::{Intervention, RuleMessage};
 use super::operand_macro::{self, OperandMacro};
 use super::phase::Phase;
 use super::plan::{RulePlan, TargetPlan, Widths};
+use super::prefilter::Scanned;
 use super::ruleset::{CompiledRule, CompiledRuleset, RuleEngineMode};
 use super::scoring::ANOMALY_SCORE;
 use crate::actions::{
@@ -821,6 +822,11 @@ impl Transaction {
         // Every match is consumed before advancing the rule cursor. Reuse
         // the allocation for later rules that match several values.
         let mut matches = Vec::new();
+        let ruleset = Arc::clone(&self.ruleset);
+        let mut scanned = ruleset
+            .prefilter_for_phase(phase)
+            .filter(|_| std::ptr::eq(rules, ruleset.rules_for_phase(phase)))
+            .map(Scanned::new);
         let mut idx = start;
         while idx < rules.len() {
             // Handle skip. A chain is one rule, as in ModSecurity v3, whose
@@ -907,8 +913,13 @@ impl Transaction {
                         && !self.controls.has_target_removals(rule.id.as_deref())
                         && !self.controls.has_tag_target_removals(rule.tags())
                 });
-            if comparison.is_none() && !plan.is_some_and(|plan| plan.rules_out_rule(&self.widths)) {
-                self.evaluate_rule(rule, plan, &mut matches)?;
+            if comparison.is_none()
+                && !plan.is_some_and(|plan| plan.rules_out_rule(&self.widths))
+                && !scanned
+                    .as_mut()
+                    .is_some_and(|s| s.rules_out_rule(idx, &self.request))
+            {
+                self.evaluate_rule(rule, plan, scanned.as_mut().map(|s| (s, idx)), &mut matches)?;
             }
             let prepared = comparison.and_then(|comparison| comparison.record.as_ref());
             let matched = prepared.is_some() || !matches.is_empty();
@@ -1237,6 +1248,7 @@ impl Transaction {
         &self,
         rule: &CompiledRule,
         plan: Option<&RulePlan>,
+        mut scanned: Option<(&mut Scanned<'_>, usize)>,
         matches: &mut Vec<RuleMatch>,
     ) -> Result<()> {
         let resolver = VariableResolver::new(
@@ -1296,7 +1308,9 @@ impl Transaction {
         // always has a value, the count. The same holds for a rule whose
         // targets `ctl:` exclusions removed entirely.
         let too_short = plan.and_then(|plan| plan.too_short.as_ref());
-        let mut test = |name: TargetName<'_>, value: Cow<'_, str>| {
+        let mut test = |name: TargetName<'_>,
+                        value: Cow<'_, str>,
+                        scanned: Option<(&mut Scanned<'_>, usize)>| {
             let operator: &dyn Operator = if !expands_operand {
                 rule.operator.as_ref()
             } else if let Some(key) = plan.and_then(|p| p.within_tx_key.as_deref()) {
@@ -1342,6 +1356,13 @@ impl Transaction {
                 return;
             }
 
+            let mut scanned = scanned;
+            if let (Some((scanned, index)), Cow::Borrowed(value)) = (&mut scanned, &value) {
+                if !scanned.may_match(*index, value) {
+                    return;
+                }
+            }
+
             // multiMatch: the operator at every stage of the pipeline, the
             // first stage that matches being the match (CRS 930110 finds
             // `..\` before t:cmdLine deletes the backslash)
@@ -1354,7 +1375,12 @@ impl Transaction {
                 };
                 hit
             } else {
-                let transformed = rule.transformations.apply(&value);
+                let transformed = match (scanned, &value) {
+                    (Some((scanned, index)), Cow::Borrowed(value)) => {
+                        scanned.text(rule, index, value)
+                    }
+                    _ => rule.transformations.apply(&value),
+                };
                 let result = operator.execute_for_rule(&transformed, rule.operator_negated);
                 (transformed, result)
             };
@@ -1403,6 +1429,13 @@ impl Transaction {
             if plan.is_some_and(|plan| plan.rules_out_target(position, &self.widths)) {
                 continue;
             }
+            let mut reads = false;
+            if let Some((scanned, index)) = &mut scanned {
+                if scanned.rules_out_target(*index, position, &self.request) {
+                    continue;
+                }
+                reads = scanned.reads(*index, position);
+            }
             // An exclusion names one variable, so it can only take values of
             // a target with that variable: the others are not filtered.
             let filter_targets = rule_has_removals
@@ -1428,7 +1461,11 @@ impl Transaction {
                 if spec.count_mode {
                     count += 1;
                 } else {
-                    test(TargetName::Value(name), value);
+                    let scanned = scanned
+                        .as_mut()
+                        .filter(|_| reads)
+                        .map(|(s, i)| (&mut **s, *i));
+                    test(TargetName::Value(name), value, scanned);
                 }
             };
             // A target the plan prepared is read where the plan says; the
@@ -1452,7 +1489,7 @@ impl Transaction {
                 Some(TargetPlan::Resolver) | None => resolver.visit(spec, each),
             }
             if spec.count_mode {
-                test(TargetName::Count(spec), Cow::Owned(count.to_string()));
+                test(TargetName::Count(spec), Cow::Owned(count.to_string()), None);
             }
         }
 
